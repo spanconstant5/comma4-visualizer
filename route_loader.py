@@ -636,6 +636,8 @@ def parse_segment_log(seg_dir: str) -> Dict[str, List]:
                         events["gps"].append((mono, {
                             "lat": float(g.latitude), "lon": float(g.longitude),
                             "bearing": float(getattr(g, "bearingDeg", 0.0)),
+                            # UTC from the GPS fix: the drive's real date/time
+                            "unix_ms": int(getattr(g, "unixTimestampMillis", 0) or 0),
                         }))
                 except Exception:
                     pass
@@ -694,6 +696,7 @@ class Route:
         self.calib = {"rpy": [0.0, 0.0, 0.0], "wide": [0.0, 0.0, 0.0], "height": 1.22}
         self._have_calib = False
         self.gps_track = []  # list of (t, lat, lon) for the OSM map
+        self.start_unix = None  # drive start (UTC seconds) from GPS, if any
         self.frames: List[FrameData] = []
         # (seg_dir, t_start, t_end) in route time, aligned to the logs
         self.segment_spans: List[Tuple[str, float, float]] = []
@@ -862,6 +865,11 @@ class Route:
 
         # Decimated GPS track (~2 Hz) for the map panel
         self.gps_track = []
+        for t, g in all_gps:
+            ms = g.get("unix_ms", 0)
+            if ms > 1.5e12:  # sane fix (after 2017)
+                self.start_unix = ms / 1000.0 - t
+                break
         last_gt = -1.0
         for t, g in all_gps:
             if t - last_gt >= 0.5:
