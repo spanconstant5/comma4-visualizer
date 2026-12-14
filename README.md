@@ -38,26 +38,40 @@ Playback speed goes from 0.25× up to 64×, so you can skim a long drive.
 own 536×240 display, rendered the way the device renders it. It's a port of
 openpilot's `selfdrive/ui/mici/onroad` code, fed from your logs:
 
+This follows the current sunnypilot comma 4 onroad UI: a black side panel on
+the **left** with the driver-monitoring face, the longitudinal indicator and
+the steering wheel, and the camera view on the right. Status changes
+(engaged, override, MADS lateral-only / longitudinal-only, disengaged) fade
+smoothly like on the device.
+
 - **Camera**: the device's zoom (follows speed), vanishing-point centring and
-  colour grade — desaturated/contrasty while engaged, dimmed when not. With
+  colour grade (more contrast always, desaturated while engaged). With
   openpilot longitudinal it switches to the **wide** camera below ~11 mph and
   back to the road camera above ~22 mph, like the device.
 - **Model**: lane lines, road edges and the path with the exact widths and
-  colours (adjacent lines turn green when engaged and orange under high
-  torque; path tinted by planned acceleration with openpilot long). Lead bars
-  appear with openpilot longitudinal.
-- **HUD**: torque arc bar, steering wheel icon (hidden when disengaged, red with
-  "!" on steer-required alerts), turn-intent arrow on lane changes, the **MAX**
-  set-speed badge for 2.5 s after you change it or engage (no constant speed
-  readout — the comma 4 doesn't show one), blind-spot icons.
+  colours (adjacent lines green when engaged, orange under high torque; path
+  tinted by planned acceleration with openpilot long). They fade out when
+  disengaged. With openpilot longitudinal you also get lead bars and the
+  **stop bar** where the model plans to stop (stop sign / red light).
+- **Steering wheel**: **green** when engaged (and in MADS lateral-only),
+  white on override / longitudinal-only, dimmed when disengaged, orange during
+  a steering-required alert. It turns with the real steering angle.
+- **HUD**: torque arc bar, the **MAX** set speed for 2.5 s after you change it
+  or engage (no constant speed readout; the comma 4 doesn't show one), the
+  driving personality name when you change it, blind-spot icons, and the
+  **confidence ball** at the right edge.
 - **Alerts**: same colours, sizes, lower-case text, slide/fade, blinking
-  turn-signal icon for lane changes and the blind-spot icon when a lane change
-  is blocked.
-- **Driver monitoring face**, **lead/following-distance indicator** and the
-  **confidence ball** in the side panel.
+  turn-signal icon (left or right) for lane changes and the blind-spot icon
+  when a lane change is blocked.
+- **Turn signals**: the comma 4 only shows a turn-signal icon inside the
+  lane-change alerts. The visualizer also blinks the same icon on the left or
+  right whenever that blinker is on, like sunnypilot's "show turn signals"
+  option.
+- **Side panel**: driver monitoring face, then the speed dial (stock
+  longitudinal) or lead car + following-distance bars (openpilot
+  longitudinal), then the steering wheel.
 
-Fonts and icons are the device's own (see `assets/comma4/NOTICE.md`); a few
-icons that aren't published by comma are drawn as close stand-ins.
+Fonts and icons are the device's own (see `assets/comma4/NOTICE.md`).
 
 ### Alerts / take-over
 

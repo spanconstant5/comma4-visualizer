@@ -121,7 +121,7 @@ class FrameData:
     lane_line_probs: list = field(default_factory=list)
     confidence: float = 0.0
     # Full model snapshot (shared reference across frames between model updates):
-    # keys: path, lanes, lane_probs, edges, edge_stds, accel_x, leads, confidence
+    # keys: path, lanes, lane_probs, edges, edge_stds, accel_x, vel_x, leads, confidence
     model: dict = None
     # Merged latest values of every other message the comma 4 UI reads
     # (carState extras, controlsState, selfdriveState, radar, events, DM, ...)
@@ -533,6 +533,7 @@ def parse_segment_log(seg_dir: str) -> Dict[str, List]:
                 lanes = [_xyz(ll) for ll in mv.laneLines] if mv.laneLines else []
                 edges = [_xyz(re) for re in mv.roadEdges] if mv.roadEdges else []
                 accel_x = list(mv.acceleration.x) if mv.acceleration and mv.acceleration.x else []
+                vel_x = list(mv.velocity.x) if mv.velocity and mv.velocity.x else []
                 leads = []
                 try:
                     for ld in mv.leadsV3:
@@ -563,6 +564,7 @@ def parse_segment_log(seg_dir: str) -> Dict[str, List]:
                     "edges": edges,
                     "edge_stds": list(mv.roadEdgeStds) if mv.roadEdgeStds else [],
                     "accel_x": accel_x,
+                    "vel_x": vel_x,
                     "leads": leads,
                     "confidence": conf,
                     "brake_dp": bk_max,
