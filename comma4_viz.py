@@ -208,7 +208,6 @@ class RouteDataSource:
         s.steer_applied = s.steer_target
         s.steer_actual = f.steering_angle
         s.steer_delta = s.steer_target - s.steer_actual
-        s.hands_on = f.steering_torque != 0 or getattr(f, 'steeringPressed', False)
         s.throttle = 8.0 if f.gas_pressed else max(0, f.a_ego * 5)
         s.brake = 15.0 if f.brake_pressed else max(0, -f.a_ego * 8)
         s.gas_pressed = f.gas_pressed
@@ -339,7 +338,6 @@ class DrivingState:
     steer_applied: float = 0.0
     steer_actual: float = 0.0
     steer_delta: float = 0.0
-    hands_on: bool = False
     throttle: float = 0.0
     brake: float = 0.0
     gas_pressed: bool = False
@@ -416,7 +414,6 @@ class DemoGenerator:
         s.steer_applied = s.steer_target
         s.steer_actual = s.steer_target * 0.7 + 0.4 * math.sin(t * 0.9)
         s.steer_delta = s.steer_target - s.steer_actual
-        s.hands_on = False
 
         # Throttle / Brake
         accel_desire = 0.8 * math.sin(t * 0.3) + 0.3 * math.sin(t * 0.8)
@@ -1204,13 +1201,7 @@ class Renderer:
             surf.blit(ll, (x0, y))
             surf.blit(vt, (w // 2 + 10, y))
             y += 28
-
-        # Hands
-        hl = self.f_body.render("HANDS", True, DIM)
-        hv = self.f_mono.render("ON WHEEL" if st.hands_on else "OFF WHEEL", True, WHITE)
-        surf.blit(hl, (x0, y))
-        surf.blit(hv, (w // 2 + 10, y))
-        y += 38
+        y += 10
 
         # Separator
         pygame.draw.line(surf, (35, 45, 60), (x0, y), (w - 15, y))
