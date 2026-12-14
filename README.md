@@ -24,12 +24,40 @@ That's the only time you touch anything build-related. Move
 
 - **File** — Open Route, Quit
 - **Playback** — Play/Pause, Restart, Set In/Out points, Speed
-- **View** — Location Panel (privacy toggle)
+- **View** — Comma 4 Screen (device view), Location Panel (privacy toggle)
 - **Export** — Export Video (full options dialog)
 - **Help** — Controls & info
 
 Drag the timeline at the bottom to scrub anywhere. Keyboard shortcuts still
-work (Space, ← →, I/O, E, M, R, Q) but everything is in the menus.
+work (Space, ← →, +/-, I/O, E, C, M, R, Q) but everything is in the menus.
+Playback speed goes from 0.25× up to 64×, so you can skim a long drive.
+
+### Comma 4 Screen — exactly what the device showed
+
+**View → Comma 4 Screen** (or **`C`**) swaps the dashboard for the comma 4's
+own 536×240 display, rendered the way the device renders it. It's a port of
+openpilot's `selfdrive/ui/mici/onroad` code, fed from your logs:
+
+- **Camera**: the device's zoom (follows speed), vanishing-point centring and
+  colour grade — desaturated/contrasty while engaged, dimmed when not. With
+  openpilot longitudinal it switches to the **wide** camera below ~11 mph and
+  back to the road camera above ~22 mph, like the device.
+- **Model**: lane lines, road edges and the path with the exact widths and
+  colours (adjacent lines turn green when engaged and orange under high
+  torque; path tinted by planned acceleration with openpilot long). Lead bars
+  appear with openpilot longitudinal.
+- **HUD**: torque arc bar, steering wheel icon (hidden when disengaged, red with
+  "!" on steer-required alerts), turn-intent arrow on lane changes, the **MAX**
+  set-speed badge for 2.5 s after you change it or engage (no constant speed
+  readout — the comma 4 doesn't show one), blind-spot icons.
+- **Alerts**: same colours, sizes, lower-case text, slide/fade, blinking
+  turn-signal icon for lane changes and the blind-spot icon when a lane change
+  is blocked.
+- **Driver monitoring face**, **lead/following-distance indicator** and the
+  **confidence ball** in the side panel.
+
+Fonts and icons are the device's own (see `assets/comma4/NOTICE.md`); a few
+icons that aren't published by comma are drawn as close stand-ins.
 
 ### Alerts / take-over
 
@@ -61,12 +89,11 @@ GPS trace and your current position. Offline, it falls back to a trace-only
 view. Press **`M`** (or View menu) to hide it, and turn it off in the export
 dialog, so a shared clip doesn't reveal where you drove.
 
-### What's on the camera vs. the dashboard
+### What's on the dashboard
 
-To match the comma 4 screen, the camera view stays clean: path, lane lines,
-road edges, turn-signal arrows, the engaged dot, the driver/steering icons,
-the MAX (set) speed badge, and take-over alerts — but **not** a constant speed
-readout. Current **speed is shown in the TELEMETRY panel** instead.
+The dashboard (the default view) is the analysis layout: road + wide cameras
+with overlays, telemetry (current speed lives here), the top-down / confidence
+panel and the location map.
 
 ### Performance
 
@@ -88,28 +115,54 @@ back to software automatically; the export encoder is chosen by a quick
 VideoToolbox that actually runs on your machine, else CPU x264 — so it works on
 AMD, NVIDIA, Intel or Apple without configuration.
 
-Note: the overlay drawing itself is CPU (pygame/SDL) — the GPU does the HEVC
-decode and encode. "All cores" is what actually saturates the CPU. (ROCm/GPU
+Note: the overlay drawing itself is CPU (pygame/SDL + OpenCV) — the GPU does
+the HEVC decode and encode. Timelapse exports skip colour conversion for the
+frames they don't show. "All cores" is what actually saturates the CPU. (ROCm/GPU
 compute doesn't apply to 2D UI drawing.)
 
 ### Export a high-res clip
 
-Press **`E`** during route playback to open the export dialog. Options:
+Press **`E`** during route playback (or Export menu) to open the export dialog.
+Click a value to change it:
 
-- **Content**: *Dashboard* (the full view) or *Camera only (sim recording)* —
-  just the camera with the openpilot overlays, like comma's own clip but at
-  much higher resolution.
-- **Camera**: Road (narrow) or Wide, for camera-only.
-- **Range**: the whole drive, or a selection — press **`I`** and **`O`** during
-  playback to set in/out points (shown on the timeline).
+- **Content**: **Comma 4 screen** (looks like a screen recording of the
+  device) or **Dashboard** (all panels).
+- **Camera** (comma 4 screen): **Auto** switches road/wide exactly like the
+  device, or force Road / Wide.
+- **Resolution** (comma 4 screen): 1072×480 (2×), 1608×720 (3×) or
+  2144×960 (4×) — drawn natively at that size, not upscaled.
+- **Supersample** (dashboard): 1× or 2× (~2880×1872).
+- **Range**: the whole drive, or a selection — press **`I`** and **`O`**
+  during playback to set in/out points (shown on the timeline).
+- **Speed**: real time, or **timelapse** 2× / 4× / 8× / 16× / 32× / 64× (the
+  dialog shows the resulting video length). Each output frame is a real
+  moment of the drive; the comma 4 screen's animations run at the sped-up
+  rate, like fast-forwarding a recording.
 - **Encoder**: **GPU** (auto-detected — AMD AMF on your 9060 XT, or NVENC/QSV)
-  or CPU. GPU is much faster.
-- **Location overlay**: on/off (privacy).
+  or CPU.
+- **Performance**: Balanced / Max / Max — ALL CORES.
+- **Location overlay** (dashboard): on/off (privacy).
 - **Save to**: pick any folder (defaults to Desktop).
 
-Dashboard exports at 2× (~2880×1872); camera-only at 1920-wide. A live
-progress bar shows frame count, encoder, elapsed time and ETA. `Esc` cancels.
-Uses a bundled ffmpeg — no extra install.
+**Shortened clips only show the clip.** When you export a selection, no frame
+reveals the rest of the drive: the GPS trace on the map is cut to the
+selection, the clock counts from the clip's start, and the header shows the
+clip length instead of the drive's segment count / total time. The comma 4
+screen export never shows any route info at all.
+
+A live progress bar (with a preview for comma 4 screen exports) shows frame
+count, encoder, elapsed time and ETA. `Esc` cancels. Uses a bundled ffmpeg —
+no extra install.
+
+### Command-line export (optional)
+
+```
+Comma4Visualizer.exe "D:\drives\my_drive" --export clip.mp4 --start 120 --end 300 --speed 8
+```
+
+Options: `--content comma4|dashboard`, `--camera auto|road|wide`,
+`--scale 2|3|4` (comma 4 screen), `--speed 1..64` (timelapse), `--start` /
+`--end` in seconds, `--cpu` (no GPU encoder), `--all-cores`.
 
 ## Getting a route off your comma 4 (Cyberduck)
 

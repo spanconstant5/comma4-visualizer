@@ -8,6 +8,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 # Bundle the capnp schema files (needed to parse openpilot logs)
 datas = [
     ('schemas', 'schemas'),
+    ('assets', 'assets'),   # comma 4 UI fonts + icons (see assets/comma4/NOTICE.md)
 ]
 
 # pycapnp ships its own .capnp system schemas + a compiler — pull them in
@@ -22,7 +23,7 @@ try:
 except Exception:
     pass
 
-hiddenimports = []
+hiddenimports = ['comma4_screen']
 for mod in ('capnp', 'cv2', 'numpy', 'pygame', 'zstandard', 'imageio_ffmpeg'):
     try:
         hiddenimports += collect_submodules(mod)

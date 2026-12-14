@@ -26,3 +26,14 @@ The Cap'n Proto schema files in schemas/ (log.capnp, car.capnp, custom.capnp,
 deprecated.capnp, include/c++.capnp) are derived from openpilot / sunnypilot
 (https://github.com/sunnypilot/sunnypilot, https://github.com/commaai/openpilot)
 and are distributed under the MIT License by their respective authors.
+
+The comma 4 UI assets in assets/comma4/ come from openpilot / sunnypilot
+(MIT). The Inter fonts in assets/comma4/fonts/ are licensed under the SIL Open
+Font License 1.1 (assets/comma4/fonts/OFL.txt). See assets/comma4/NOTICE.md.
+
+comma4_screen.py is a port of openpilot's selfdrive/ui/mici/onroad renderer
+(MIT License, Copyright (c) 2018, Comma.ai, Inc.), including small sunnypilot
+additions (lateral-only/longitudinal-only colours, blind-spot icons). sunnypilot
+is Copyright (c) 2024, Haibin Wen, SUNNYPILOT LLC under its own "Custom MIT
+License", which requires the author's written permission for commercial,
+for-profit or closed-source use. This project is free and open source.

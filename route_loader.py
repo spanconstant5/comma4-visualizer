@@ -123,6 +123,9 @@ class FrameData:
     # Full model snapshot (shared reference across frames between model updates):
     # keys: path, lanes, lane_probs, edges, edge_stds, accel_x, leads, confidence
     model: dict = None
+    # Merged latest values of every other message the comma 4 UI reads
+    # (carState extras, controlsState, selfdriveState, radar, events, DM, ...)
+    ui: dict = None
 
     # map / gps
     road_name: str = ""
@@ -227,6 +230,11 @@ def _extract_seg_num(dirname: str) -> Optional[int]:
         except ValueError:
             pass
     return None
+
+
+# Messages whose latest values are merged into FrameData.ui for the comma 4 UI
+_UI_STREAMS = ("onroadEvents", "driverMonitoringState", "longitudinalPlan",
+               "carOutput", "carControl", "vehicleParameters")
 
 
 def camera_config(device_type: str, sensor: str) -> dict:
@@ -359,6 +367,12 @@ def parse_segment_log(seg_dir: str) -> Dict[str, List]:
         "gps": [],
         "liveMapDataSP": [],
         "navInstruction": [],
+        "onroadEvents": [],
+        "driverMonitoringState": [],
+        "longitudinalPlan": [],
+        "carOutput": [],
+        "carControl": [],
+        "vehicleParameters": [],
     }
 
     with _open_log(log_file) as f:
@@ -394,13 +408,21 @@ def parse_segment_log(seg_dir: str) -> Dict[str, List]:
                     "leftBlinker": cs.leftBlinker,
                     "rightBlinker": cs.rightBlinker,
                     "steeringPressed": cs.steeringPressed,
+                    "vEgoCluster": float(getattr(cs, "vEgoCluster", 0.0)),
+                    "leftBlindspot": bool(getattr(cs, "leftBlindspot", False)),
+                    "rightBlindspot": bool(getattr(cs, "rightBlindspot", False)),
                 }))
 
             elif which == "controlsState":
                 ctrl = event.controlsState
+                try:
+                    lat_type = ctrl.lateralControlState.which()
+                except Exception:
+                    lat_type = ""
                 events["controlsState"].append((mono, {
                     "curvature": ctrl.curvature,
                     "desiredCurvature": ctrl.desiredCurvature,
+                    "latType": str(lat_type),
                 }))
 
             elif which == "selfdriveState":
@@ -413,7 +435,65 @@ def parse_segment_log(seg_dir: str) -> Dict[str, List]:
                     "alert2": str(sd.alertText2),
                     "alert_status": str(sd.alertStatus),
                     "alert_size": str(sd.alertSize),
+                    "alert_type": str(getattr(sd, "alertType", "")),
+                    "alert_visual": str(getattr(sd, "alertHudVisual", "none")),
+                    "engageable": bool(getattr(sd, "engageable", False)),
+                    "personality": str(getattr(sd, "personality", "standard")),
                 }))
+
+            elif which == "onroadEvents":
+                try:
+                    events["onroadEvents"].append((mono, {
+                        "names": [str(e.name) for e in event.onroadEvents]}))
+                except Exception:
+                    pass
+
+            elif which == "driverMonitoringState":
+                try:
+                    dm = event.driverMonitoringState
+                    vp = dm.visionPolicyState
+                    events["driverMonitoringState"].append((mono, {
+                        "dm_active": str(dm.activePolicy) == "vision",
+                        "dm_rhd": bool(dm.isRHD),
+                        "dm_face": bool(vp.faceDetected),
+                        "dm_awareness": int(vp.awarenessPercent),
+                        "dm_pitch": float(vp.pose.pitch),
+                        "dm_yaw": float(vp.pose.yaw),
+                        "dm_always_on": bool(dm.alwaysOn),
+                    }))
+                except Exception:
+                    pass
+
+            elif which == "longitudinalPlan":
+                try:
+                    lp = event.longitudinalPlan
+                    events["longitudinalPlan"].append((mono, {
+                        "has_lead": bool(lp.hasLead),
+                        "plan_source": str(lp.longitudinalPlanSource),
+                    }))
+                except Exception:
+                    pass
+
+            elif which == "carOutput":
+                try:
+                    events["carOutput"].append((mono, {
+                        "out_torque": float(event.carOutput.actuatorsOutput.torque)}))
+                except Exception:
+                    pass
+
+            elif which == "carControl":
+                try:
+                    events["carControl"].append((mono, {
+                        "lat_active": bool(event.carControl.latActive)}))
+                except Exception:
+                    pass
+
+            elif which == "vehicleParameters":
+                try:
+                    events["vehicleParameters"].append((mono, {
+                        "roll": float(event.vehicleParameters.roll)}))
+                except Exception:
+                    pass
 
             elif which == "selfdriveStateSP":
                 try:
@@ -438,6 +518,7 @@ def parse_segment_log(seg_dir: str) -> Dict[str, List]:
                     "lead1_vLead": lead1.vLead,
                     "lead2_present": lead2.present if hasattr(lead2, 'present') else False,
                     "lead2_dRel": lead2.dRel,
+                    "lead2_yRel": lead2.yRel,
                 }))
 
             elif which == "modelV2":
@@ -462,11 +543,13 @@ def parse_segment_log(seg_dir: str) -> Dict[str, List]:
 
                 # comma 4 confidence = (1 - max brakeDisengageProb) * (1 - max steerOverrideProb)
                 conf = 0.5
+                bk_max = so_max = 0.0
                 try:
                     dp = mv.meta.disengagePredictions
                     bk = list(dp.brakeDisengageProbs) or [0.0]
                     so = list(dp.steerOverrideProbs) or [0.0]
-                    conf = (1.0 - max(bk)) * (1.0 - max(so))
+                    bk_max, so_max = max(bk), max(so)
+                    conf = (1.0 - bk_max) * (1.0 - so_max)
                 except Exception:
                     try:
                         conf = mv.meta.engagedProb
@@ -482,6 +565,8 @@ def parse_segment_log(seg_dir: str) -> Dict[str, List]:
                     "accel_x": accel_x,
                     "leads": leads,
                     "confidence": conf,
+                    "brake_dp": bk_max,
+                    "steer_dp": so_max,
                     # legacy scalar views kept for any older code paths
                     "path_x": list(path[:, 0]) if path.size else [],
                     "path_y": list(path[:, 1]) if path.size else [],
@@ -505,6 +590,8 @@ def parse_segment_log(seg_dir: str) -> Dict[str, List]:
                 cp = event.carParams
                 events["carParams"].append((mono, {
                     "carFingerprint": str(cp.carFingerprint) if hasattr(cp, 'carFingerprint') else "",
+                    "op_long": bool(getattr(cp, "openpilotLongitudinalControl", False)),
+                    "max_lat_accel": float(getattr(cp, "maxLateralAccel", 0.0) or 0.0),
                 }))
 
             elif which == "modelManagerSP":
@@ -600,6 +687,8 @@ class Route:
         self.model_runner = ""
         self.device_type = ""
         self.camera_sensor = ""
+        self.op_long = False          # carParams.openpilotLongitudinalControl
+        self.max_lat_accel = 0.0      # carParams.maxLateralAccel
         self.cam_config = camera_config("mici", "")  # default comma 4
         # Calibration for projecting the model into the camera image
         self.calib = {"rpy": [0.0, 0.0, 0.0], "wide": [0.0, 0.0, 0.0], "height": 1.22}
@@ -645,6 +734,7 @@ class Route:
         all_gps = []
         all_map = []
         all_nav = []
+        all_ui = {name: [] for name in _UI_STREAMS}
         time_offset = 0
         route_start_ns = None
         seg_marks = []  # (seg_dir, t_start) for segments that parsed, in order
@@ -666,7 +756,10 @@ class Route:
 
             # Get car fingerprint from first available segment
             if not self.car_fingerprint and events.get("carParams"):
-                self.car_fingerprint = events["carParams"][0][1].get("carFingerprint", "")
+                cpd = events["carParams"][0][1]
+                self.car_fingerprint = cpd.get("carFingerprint", "")
+                self.op_long = cpd.get("op_long", False)
+                self.max_lat_accel = cpd.get("max_lat_accel", 0.0)
 
             # Capture the active driving model name if the log reports it
             if not self.model_name and events.get("modelManagerSP"):
@@ -743,6 +836,10 @@ class Route:
                 t = (mono - route_start_ns) / 1e9
                 all_nav.append((t, data))
 
+            for name in _UI_STREAMS:
+                for mono, data in events.get(name, []):
+                    all_ui[name].append(((mono - route_start_ns) / 1e9, data))
+
         # Build segment spans: each span runs until the next segment starts,
         # with the last one defaulting to a 60s comma segment.
         for idx, (seg_dir, t_start) in enumerate(seg_marks):
@@ -793,6 +890,10 @@ class Route:
         last_map = {}
         last_nav = {}
         nav_idx = 0
+        for name in _UI_STREAMS:
+            all_ui[name].sort(key=lambda x: x[0])
+        ui_idx = {name: 0 for name in _UI_STREAMS}
+        ui_last = {name: {} for name in _UI_STREAMS}
 
         last_frame_t = -1.0
 
@@ -833,6 +934,21 @@ class Route:
             while nav_idx < len(all_nav) and all_nav[nav_idx][0] <= t:
                 last_nav = all_nav[nav_idx][1]
                 nav_idx += 1
+
+            for name in _UI_STREAMS:
+                stream, k = all_ui[name], ui_idx[name]
+                while k < len(stream) and stream[k][0] <= t:
+                    ui_last[name] = stream[k][1]
+                    k += 1
+                ui_idx[name] = k
+
+            ui = {}
+            ui.update(cs_data)
+            ui.update(last_ctrl)
+            ui.update(last_sd)
+            ui.update(last_radar)
+            for name in _UI_STREAMS:
+                ui.update(ui_last[name])
 
             frame = FrameData(
                 t=t,
@@ -883,6 +999,7 @@ class Route:
                 nav_street=last_nav.get("street", ""),
                 nav_dist=last_nav.get("dist", 0.0),
                 car_fingerprint=self.car_fingerprint,
+                ui=ui,
             )
             self.frames.append(frame)
 
@@ -958,6 +1075,12 @@ class _SegmentDecoder:
         if idx == self.pos and self.last is not None:
             return self.last
         frame = self.last
+        # Skipped frames (timelapse / seeks) are only grabbed (decoded, never
+        # colour-converted or copied) — far cheaper than read() for each.
+        while self.pos < idx - 1:
+            if not self.cap.grab():
+                break
+            self.pos += 1
         while self.pos < idx:
             ok, bgr = self.cap.read()
             if not ok:
