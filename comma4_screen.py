@@ -3,20 +3,27 @@ comma 4 (mici) onroad screen renderer.
 
 A faithful re-implementation of what the comma 4's own 536x240 display shows
 while driving, so an export looks like a screen recording of the device.
-Ported from openpilot/sunnypilot `selfdrive/ui/mici/onroad/*` (MIT):
+Ported from openpilot/sunnypilot `selfdrive/ui/mici/onroad/*` (MIT), matching
+the redesigned onroad UI (status fades, left side panel):
 
+  * layout: 72 px black side panel on the LEFT (driver monitoring "DMoji",
+    longitudinal indicator, steering wheel), 464 px camera view on the right
+  * status fade: engaged / override / lateral-only (MADS) / longitudinal-only /
+    disengaged blend smoothly, override held 0.3 s while re-engaging
   * camera: speed-following zoom, auto road<->wide switching (openpilot long),
-    vanishing-point centring and the device's engaged colour grade
-    (20% saturation, +20% contrast, gamma 1/1.28; 85% brightness disengaged)
-  * model: lane lines / road edges / path ribbon with the exact widths,
-    colours, gradients, torque tinting and lead-distance path clipping
-  * lead bars (openpilot longitudinal only), onroad fade, rounded corners
-  * HUD: torque arc bar, steering wheel (+critical), turn-intent arrow,
-    MAX set-speed badge (2.5 s after change/engage), blind-spot icons
+    vanishing-point centring and the device's colour grade (+20% contrast,
+    gamma 1/1.28; 20% saturation while engaged)
+  * model: lane lines / road edges / path ribbon fading out when disengaged,
+    torque tinting, lead-distance path clipping, lead bars and the planned
+    stop bar (openpilot longitudinal only), onroad fade, rounded corners
+  * HUD: torque arc bar, MAX set speed / driving personality with text shadow,
+    blind-spot icons, confidence ball
+  * steering wheel: green when engaged (also lateral-only MADS), white
+    otherwise, orange during a steering-required alert, dimmed when disengaged
   * alerts: slide/fade, status colours, lane-change turn-signal blinking,
     blind-spot (lane change blocked) icon, wrapped lower-case text
-  * driver-monitoring "DMoji", longitudinal lead/personality indicator
-  * side-panel confidence ball
+  * longitudinal indicator: speed dial (stock longitudinal) or lead car +
+    personality distance bars (openpilot longitudinal)
 
 Everything is drawn natively at `scale` x the device resolution (no blurry
 upscaling). Animations use first-order filters integrated over *route* time,
@@ -41,9 +48,10 @@ except Exception:  # pragma: no cover - cv2 is a hard dependency of the app
 # ── Device constants (selfdrive/ui/mici) ─────────────────────────────────────
 
 SCREEN_W, SCREEN_H = 536, 240
-SIDE_PANEL_WIDTH = 60
-CONTENT_W = SCREEN_W - SIDE_PANEL_WIDTH      # 476
+SIDE_PANEL_WIDTH = 72
+CONTENT_W = SCREEN_W - SIDE_PANEL_WIDTH      # 464
 FONT_SCALE = 1.16                            # system/ui/lib/application.py
+DIMMED_ICON_ALPHA = 0.32                     # side panel icons while disengaged
 
 WIDE_CAM_MAX_SPEED = 5.0    # m/s
 ROAD_CAM_MIN_SPEED = 10.0   # m/s
@@ -52,35 +60,53 @@ CAM_Y_OFFSET = 20
 CLIP_MARGIN = 500
 MIN_DRAW_DISTANCE = 10.0
 MAX_DRAW_DISTANCE = 100.0
-LEAD_BAR_LENGTH = 12.0
+LEAD_BAR_LENGTH = 10.0
 LEAD_BAR_WIDTH = 1.8
 RADAR_TO_CAMERA = 1.52
 HEIGHT_INIT = 1.22
+PATH_HALF_WIDTH = 0.9
+LANE_LINE_WIDTHS = (0.12, 0.16, 0.16, 0.16)
+ROAD_EDGE_WIDTH = 0.16
+LANE_EDGES = (-1.8, 1.8)          # m, stop bar width without lane lines
+LANE_LINE_PROB = 0.5
+STOP_SPEED = 1.0                  # m/s, planned speed that counts as stopping
+STOP_APPEAR_DISTANCE = (8.0, 50.0)
+STOP_LEAD_MARGIN = 15.0
 
 SET_SPEED_NA = 255
 KM_TO_MILE = 0.621371
 SET_SPEED_PERSISTENCE = 2.5
 TORQUE_ANGLE_SPAN = 12.7
 DEFAULT_MAX_LAT_ACCEL = 3.0
-ALERT_MARGIN = 18
+ALERT_MARGIN = 20
+ALERT_TITLE_LETTER_SPACING = -0.02
+ALERT_TITLE_MIN_FONT = 64
 TURN_SIGNAL_BLINK_PERIOD = 1 / (80 / 60)
-HIGHLIGHT_TIME = 2.5
 AWARENESS_UNFULL_PERCENT = 95
+WHEEL_SIZE = 52
+SHADOW_OFFSET, SHADOW_SIGMA, SHADOW_ALPHA = 2, 4, 0.5
+SHADOW_QUANTILES = (-1.53, -0.89, -0.49, -0.16, 0.16, 0.49, 0.89, 1.53)
+OVERRIDE_HOLD = 0.3
 
 DISENGAGED, ENGAGED, OVERRIDE, LAT_ONLY, LONG_ONLY = (
     "disengaged", "engaged", "override", "lat_only", "long_only")
+STATUSES = (DISENGAGED, ENGAGED, OVERRIDE, LAT_ONLY, LONG_ONLY)   # UIStatus order
 
+WHITE = (255, 255, 255, 255)
+GREEN = (0, 255, 64, 255)
+ORANGE = (255, 115, 0, 255)
 LANE_LINE_COLORS = {
-    DISENGAGED: (200, 200, 200), OVERRIDE: (255, 255, 255), ENGAGED: (0, 255, 64),
-    LAT_ONLY: (0, 255, 64), LONG_ONLY: (0, 255, 64),
+    DISENGAGED: (200, 200, 200, 255), OVERRIDE: WHITE, ENGAGED: GREEN,
+    LAT_ONLY: GREEN, LONG_ONLY: GREEN,
 }
 STOCK_PATH_GRADIENT = ([(13, 248, 122, 102), (114, 255, 92, 89), (114, 255, 92, 0)],
                        [0.0, 0.5, 1.0])
 ALERT_COLORS = {"normal": (0, 0, 0), "userPrompt": (255, 115, 0), "critical": (255, 0, 21)}
-LAT_ONLY_COLOR = (0x00, 0xC8, 0xC8)
-LONG_ONLY_COLOR = (0x96, 0x1C, 0xA8)
-CONE_GREEN = (0, 255, 64)
-CONE_ORANGE = (255, 115, 0)
+MADS_DOT_COLORS = {LAT_ONLY: (0x00, 0xC8, 0xC8, 255), LONG_ONLY: (0x96, 0x1C, 0xA8, 255)}
+DM_ALERTS = ("driverDistracted2", "driverDistracted3")
+UNCOLORED_ALERTS = ("brakeHold", "resumeRequired", "laneChangeBlocked",
+                    "driverUnresponsive1", "driverUnresponsive2", "driverUnresponsive3")
+LANE_CHANGE_ALERTS = ("preLaneChangeLeft", "preLaneChangeRight", "laneChange")
 
 PERSONALITY = {"aggressive": 0, "standard": 1, "relaxed": 2}
 
@@ -97,7 +123,7 @@ class _Clock:
 
 
 class FOF:
-    """openpilot FirstOrderFilter with a variable time step."""
+    """openpilot FirstOrderFilter with a variable time step (scalar or array)."""
     __slots__ = ("x", "rc", "initialized", "clk")
 
     def __init__(self, clk, x0, rc, initialized=True):
@@ -137,8 +163,45 @@ class Bounce(FOF):
         return self.x
 
 
+def _hysteresis(x, state, on, off):
+    return x > on or (state and x > off)
+
+
+class StatusFade:
+    """mici/onroad/status.py: ui status as weights faded with rc.
+
+    Override is held for OVERRIDE_HOLD while engaged so gas/steer taps that
+    flap engaged<->override every frame show a steady override."""
+
+    def __init__(self, clk, rc=0.1):
+        self.clk = clk
+        self.f = FOF(clk, np.zeros(len(STATUSES)), rc, initialized=False)
+        self._override_t = -1e9
+
+    def update(self, status, now):
+        if status == OVERRIDE:
+            self._override_t = now
+        held = status == ENGAGED and 0 <= now - self._override_t < OVERRIDE_HOLD
+        s = OVERRIDE if held else status
+        self.f.update(np.array([s == k for k in STATUSES], dtype=float))
+
+    def w(self, status):
+        return float(self.f.x[STATUSES.index(status)])
+
+    def color(self, colors):
+        """MADS statuses a caller leaves out take the engaged (lateral only)
+        or disengaged (longitudinal only) colour, like sunnypilot."""
+        colors = {LAT_ONLY: colors[ENGAGED], LONG_ONLY: colors[DISENGAGED], **colors}
+        rgba = sum(w * np.array(colors[s], dtype=float) for w, s in zip(self.f.x, STATUSES))
+        return tuple(int(v) for v in np.round(rgba))
+
+
+def lerp_color(a, b, t):
+    return tuple(int(round(x + (y - x) * t)) for x, y in zip(a, b))
+
+
 def blend_colors(a, b, f):
-    """mici blend_colors: HSV blend; raylib's ColorFromHSV returns alpha 255."""
+    """mici blend_colors: HSV blend of rgb, linear blend of alpha."""
     h0, s0, v0 = colorsys.rgb_to_hsv(a[0] / 255, a[1] / 255, a[2] / 255)
     h1, s1, v1 = colorsys.rgb_to_hsv(b[0] / 255, b[1] / 255, b[2] / 255)
     h0 *= 360.0
@@ -146,7 +209,9 @@ def blend_colors(a, b, f):
     dh = ((h1 - h0 + 180) % 360) - 180
     r, g, bb = colorsys.hsv_to_rgb(((h0 + f * dh) % 360) / 360.0,
                                    s0 + f * (s1 - s0), v0 + f * (v1 - v0))
-    return (int(r * 255), int(g * 255), int(bb * 255), 255)
+    aa = a[3] if len(a) > 3 else 255
+    ba = b[3] if len(b) > 3 else 255
+    return (int(r * 255), int(g * 255), int(bb * 255), int(round(aa + f * (ba - aa))))
 
 
 def _euler2rot(e):
@@ -161,6 +226,7 @@ def _euler2rot(e):
 
 
 VIEW_FROM_DEVICE = np.array([[0, 1, 0], [0, 0, 1], [1, 0, 0]], dtype=float)
+CIRCLE_PTS = np.stack([np.cos(_t := np.linspace(0, 2 * np.pi, 64, endpoint=False)), np.sin(_t)], axis=1)
 
 
 @lru_cache(maxsize=512)
@@ -225,24 +291,71 @@ def pick_camera(mode, op_long, v_ego, prev="road"):
     return prev
 
 
+class _StopPoint:
+    """model_renderer.StopPoint: where the model plans to stop with no lead
+    to stop behind (stop sign, red light)."""
+
+    def __init__(self, clk):
+        self.bar = None
+        self.d = 0.0
+        self.planned = None
+        self.visible = False
+        self._planning, self._planning_f = False, FOF(clk, 0.0, 0.3)
+        self._behind, self._behind_f = False, FOF(clk, 0.0, 0.3)
+        self.edges = [FOF(clk, y, 0.2, initialized=False) for y in LANE_EDGES]
+        self.fade = FOF(clk, 0.0, 0.1)
+
+    def update(self, m, updated, v_ego, dt, lead_ds):
+        self.d = max(self.d - v_ego * dt, 0.0)
+        if updated:
+            self.planned = self._planned_stop(m)
+            if self.planned is not None:
+                self.d = self.d + 0.3 * (self.planned - self.d) if self.visible else self.planned
+        self._planning = _hysteresis(self._planning_f.update(float(self.planned is not None)),
+                                     self._planning, 0.6, 0.2)
+        behind = any(d < self.d + RADAR_TO_CAMERA + STOP_LEAD_MARGIN for d in lead_ds)
+        self._behind = _hysteresis(self._behind_f.update(float(behind)), self._behind, 0.6, 0.1)
+        appear = STOP_APPEAR_DISTANCE[0] < self.d < STOP_APPEAR_DISTANCE[1]
+        self.visible = self._planning and not self._behind and (self.visible or appear)
+        return self.visible
+
+    @staticmethod
+    def _planned_stop(m):
+        vx = np.asarray(m.get("vel_x") or [], dtype=np.float64)
+        path = m.get("path")
+        if path is None or len(path) == 0 or len(vx) != len(path):
+            return None
+        px = np.asarray(path, dtype=np.float64)[:, 0]
+        stopped = np.flatnonzero(vx < STOP_SPEED)
+        if not stopped.size:
+            return None
+        i = stopped[0]
+        return 0.0 if i == 0 else float(np.interp(STOP_SPEED, vx[[i, i - 1]], px[[i, i - 1]]))
+
+
 # ── Renderer ─────────────────────────────────────────────────────────────────
 
 class Comma4Screen:
     """Renders FrameData into a pygame Surface of (536*scale, 240*scale)."""
 
     def __init__(self, cam_config, calib, op_long=False, max_lat_accel=0.0,
-                 scale=2.0, camera_mode="auto", is_metric=False, show_blindspot=True):
+                 scale=2.0, camera_mode="auto", is_metric=False, show_blindspot=True,
+                 show_blinkers=True):
         pygame.font.init()
         self.S = float(scale)
         self.W = int(round(SCREEN_W * self.S))
         self.H = int(round(SCREEN_H * self.S))
         self.CW = int(round(CONTENT_W * self.S))
+        self.PW = self.W - self.CW
         self.cam_config = cam_config
         self.op_long = bool(op_long)
         self.max_lat_accel = float(max_lat_accel) or DEFAULT_MAX_LAT_ACCEL
         self.camera_mode = camera_mode      # auto | road | wide
         self.is_metric = is_metric
         self.show_blindspot = show_blindspot
+        # Not on the comma 4 itself (it only shows turn signals inside lane
+        # change alerts): sunnypilot's "show turn signals" icons for any blinker.
+        self.show_blinkers = show_blinkers
         self.clk = _Clock()
 
         calib = calib or {}
@@ -251,20 +364,20 @@ class Comma4Screen:
         self.view_from_calib = VIEW_FROM_DEVICE @ dfc
         self.view_from_wide = VIEW_FROM_DEVICE @ _euler2rot(calib.get("wide", [0, 0, 0])) @ dfc
 
-        # camera grade (cameraview.py COMMA_HARDWARE fragment shader)
+        # camera grade (mici/onroad/cameraview.py frame_color)
         v = np.arange(256, dtype=np.float64) / 255.0
-        eng = np.clip((v - 0.5) * 1.2 + 0.5, 0, 1) ** (1 / 1.28)
-        self._lut_eng = np.clip(np.round(eng * 255), 0, 255).astype(np.uint8)
-        self._lut_dis = np.clip(np.round(v * 0.85 * 255), 0, 255).astype(np.uint8)
+        curve = np.clip((v - 0.5) * 1.2 + 0.5, 0, 1) ** (1 / 1.28)
+        self._lut = np.clip(np.round(curve * 255), 0, 255).astype(np.uint8)
         lum = np.array([0.299, 0.587, 0.114])
         self._desat = (0.8 * np.tile(lum, (3, 1)) + 0.2 * np.eye(3)).astype(np.float32)
 
         self._content = pygame.Surface((self.CW, self.H))
+        self._panel = pygame.Surface((max(1, self.PW), self.H))
         self._out = pygame.Surface((self.W, self.H))
         self._fonts = {}
         self._font_ratio = {}
         self._text_cache = OrderedDict()
-        self._tint_cache = {}
+        self._shadow_cache = OrderedDict()
         self._load_assets()
         self._stream = "road"
         self.reset()
@@ -294,50 +407,32 @@ class Comma4Screen:
         return im
 
     def _load_assets(self):
-        S = self.S
         self.tx_fade = self._tex("icons/onroad/onroad_fade.png", CONTENT_W, SCREEN_H)
-        self.tx_wheel = self._tex("icons/wheel.png", 50, 50)
-        self.tx_wheel_crit = self._tinted(self.tx_wheel, (255, 66, 66)) if self.tx_wheel else None
+        self.tx_wheel = self._tex("icons/wheel.png", WHEEL_SIZE, WHEEL_SIZE)
+        self.tx_wheel_glow = self._glow_highlight(self.tx_wheel)
         self.tx_ts_left = self._tex("icons/onroad/turn_signal_left.png", 104, 96)
         self.tx_ts_right = self._tex("icons/onroad/turn_signal_left.png", 104, 96, flip_x=True)
         self.tx_bs_alert_l = self._tex("icons/onroad/blind_spot_left.png", 134, 150)
         self.tx_bs_alert_r = self._tex("icons/onroad/blind_spot_left.png", 134, 150, flip_x=True)
         self.tx_bs_l = self._tex("icons/onroad/blind_spot_left.png", 108, 128)
         self.tx_bs_r = self._tex("icons/onroad/blind_spot_left.png", 108, 128, flip_x=True)
-        self.tx_dm_bg = self._tex("icons/onroad/driver_monitoring/dm_background.png", 60, 60)
-        self.tx_dm_person = self._tex("icons/onroad/driver_monitoring/dm_person.png", 52, 52)
-        self.tx_dm_cone = self._tex("icons/onroad/driver_monitoring/dm_cone.png", 52, 52)
-        self.tx_car = self._tex("icons/longitudinal/car.png", 35, 27)
-        self.tx_car_green = self._glow_icon(self.tx_car, (0, 255, 64), 50, 42) if self.tx_car else None
-        self.tx_dist = []
-        for (w, h), (gw, gh) in (((32, 7), (60, 35)), ((40, 9), (68, 37)), ((48, 11), (76, 39))):
-            bar = self._pill(w, h, (255, 255, 255))
-            self.tx_dist.append((bar, self._glow_icon(self._pill(w, h, (255, 255, 255)),
-                                                       (0, 255, 64), gw, gh)))
-        self.tx_excl = self._exclamation()
-        self.tx_intent_l, self.tx_intent_r = self._turn_intent_canvases()
+        dm = "icons/onroad/driver_monitoring/"
+        self.tx_dm_person = self._tex(dm + "dm_person.png", 52, 52)
+        self.tx_dm_person_glow = self._glow_highlight(self.tx_dm_person, (64.42 / 128, 79 / 128),
+                                                      (40.82 / 128, 49 / 128))
+        self.tx_dm_cone = self._tex(dm + "dm_cone.png", 52, 52)
+        lg = "icons/longitudinal/"
+        self.tx_speed_dial = self._tex(lg + "speed_dial.png", 56, 48)
+        self.li_icons = [(self._tex(lg + "car.png", 40, 31), 96),
+                         (self._tex(lg + "distance_1.png", 33, 8), 123),
+                         (self._tex(lg + "distance_2.png", 40, 9), 138),
+                         (self._tex(lg + "distance_3.png", 48, 10), 155)]
         self._corner_mask = self._make_corner_mask()
-        self._ball_cache = {}
-        self._shadow = self._radial_shadow(81)
 
     def _tinted(self, tex, rgb):
         t = tex.copy()
         t.fill((rgb[0], rgb[1], rgb[2], 255), special_flags=pygame.BLEND_RGBA_MULT)
         return t
-
-    def _pill(self, w, h, rgb):
-        S = self.S
-        W, H = max(1, int(round(w * S))), max(1, int(round(h * S)))
-        a = np.zeros((H * 4, W * 4), np.uint8)
-        r = H * 2
-        if cv2 is not None:
-            cv2.rectangle(a, (r, 0), (W * 4 - r, H * 4 - 1), 255, -1)
-            cv2.circle(a, (r, r), r, 255, -1, cv2.LINE_AA)
-            cv2.circle(a, (W * 4 - r, r), r, 255, -1, cv2.LINE_AA)
-            a = cv2.resize(a, (W, H), interpolation=cv2.INTER_AREA)
-        else:
-            a = np.full((H, W), 255, np.uint8)
-        return self._rgba_surface(a, rgb)
 
     def _rgba_surface(self, alpha, rgb):
         # BGRA byte order matches the usual 32-bit display format, which keeps
@@ -348,61 +443,16 @@ class Comma4Screen:
         bgra[..., 3] = alpha
         return pygame.image.frombuffer(bgra.tobytes(), (w, h), "BGRA").copy()
 
-    def _glow_icon(self, tex, rgb, w, h):
-        """Green 'highlight' variant: tinted icon with a soft glow (asset not public)."""
-        S = self.S
-        W, H = max(1, int(round(w * S))), max(1, int(round(h * S)))
-        a = np.zeros((H, W), np.float32)
-        src = pygame.surfarray.pixels_alpha(tex).T.astype(np.float32)
-        y0, x0 = (H - src.shape[0]) // 2, (W - src.shape[1]) // 2
-        a[y0:y0 + src.shape[0], x0:x0 + src.shape[1]] = src
-        glow = a
-        if cv2 is not None:
-            glow = cv2.GaussianBlur(a, (0, 0), 3.0 * S) * 0.9
-        out = np.clip(np.maximum(a, glow), 0, 255).astype(np.uint8)
-        return self._rgba_surface(out, rgb)
-
-    def _exclamation(self):
-        S = self.S
-        W, H = max(1, int(round(9 * S))), max(1, int(round(44 * S)))
-        a = np.zeros((H * 4, W * 4), np.uint8)
-        if cv2 is not None:
-            r = W * 2
-            cv2.rectangle(a, (0, r), (W * 4 - 1, int(H * 4 * 0.70) - r), 255, -1)
-            cv2.circle(a, (r, r), r, 255, -1, cv2.LINE_AA)
-            cv2.circle(a, (r, int(H * 4 * 0.70) - r), r, 255, -1, cv2.LINE_AA)
-            cv2.circle(a, (r, H * 4 - r), r, 255, -1, cv2.LINE_AA)
-            a = cv2.resize(a, (W, H), interpolation=cv2.INTER_AREA)
-        return self._rgba_surface(a, (255, 255, 255))
-
-    def _turn_intent_canvases(self):
-        """Arc arrow above the wheel (turn_intent_left.png isn't public).
-
-        Returned as a square canvas centred on the wheel so it can be rotated
-        about the wheel centre exactly like draw_texture_pro's origin."""
-        S = self.S
-        half = int(round(50 * S))
-        n = half * 2
-        ss = 4
-        a = np.zeros((n * ss, n * ss), np.uint8)
-        if cv2 is not None:
-            c = n * ss // 2
-            r = int(37 * S * ss)
-            th = max(1, int(4 * S * ss))
-            cv2.ellipse(a, (c, c), (r, r), 0, -90 - 34, -90 + 30, 255, th, cv2.LINE_AA)
-            # arrow head at the left end, pointing along the arc (counter-clockwise)
-            ang = math.radians(-90 - 34)
-            tip = np.array([c + r * math.cos(ang), c + r * math.sin(ang)])
-            tang = np.array([math.sin(ang), -math.cos(ang)])   # CCW direction
-            norm = np.array([math.cos(ang), math.sin(ang)])
-            L = 9 * S * ss
-            tip2 = tip + tang * L * 0.55
-            p1 = tip - tang * L * 0.45 + norm * L * 0.6
-            p2 = tip - tang * L * 0.45 - norm * L * 0.6
-            cv2.fillPoly(a, [np.round(np.array([tip2, p1, p2])).astype(np.int32)], 255, cv2.LINE_AA)
-            a = cv2.resize(a, (n, n), interpolation=cv2.INTER_AREA)
-        left = self._rgba_surface(a, (255, 255, 255))
-        return left, pygame.transform.flip(left, True, False)
+    def _glow_highlight(self, tex, center=(0.5, 0.5), radius=(0.5, 0.5)):
+        """mici glow_highlight_texture: white, the icon's alpha * 128 fading
+        out radially from `center` (relative), drawn over a lit icon."""
+        if tex is None:
+            return None
+        a = pygame.surfarray.array_alpha(tex).T.astype(np.float32) / 255.0
+        h, w = a.shape
+        yy, xx = np.mgrid[:h, :w]
+        r = np.hypot(((xx + 0.5) / w - center[0]) / radius[0], ((yy + 0.5) / h - center[1]) / radius[1])
+        return self._rgba_surface(np.clip(a * 128 * (1 - r), 0, 255).astype(np.uint8), (255, 255, 255))
 
     def _make_corner_mask(self):
         """Black rounded corners (draw_rectangle_rounded_lines_ex roundness 0.204)."""
@@ -414,14 +464,6 @@ class Comma4Screen:
         d = np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2)
         alpha = np.clip((d - r + 0.5) * 255, 0, 255).astype(np.uint8)
         return self._rgba_surface(alpha, (0, 0, 0))
-
-    def _radial_shadow(self, radius):
-        R = radius * self.S
-        n = int(math.ceil(R * 2))
-        ys, xs = np.mgrid[0:n, 0:n].astype(np.float32) + 0.5
-        d = np.sqrt((xs - R) ** 2 + (ys - R) ** 2) / R
-        alpha = np.clip(1.0 - d, 0, 1) * 255
-        return self._rgba_surface(alpha.astype(np.uint8), (0, 0, 0))
 
     # ── text (raylib metrics: size*FONT_SCALE px, per-glyph advance + spacing) ──
 
@@ -562,6 +604,34 @@ class Comma4Screen:
         layer = pygame.image.frombuffer(rgba.tobytes(), (w, h), "BGRA")
         surf.blit(layer, (x0, y0))
 
+
+    def _shadowed_text(self, surf, text, weight, size, x, y, alpha):
+        """hud_renderer._draw_text: white text at 0.9 alpha over a soft black
+        drop shadow (gaussian sigma 4, 2 px down, cut out under the text)."""
+        if alpha <= 0.002 or not text:
+            return
+        S = self.S
+        ts = self._text(text, weight, size)
+        key = (text, weight, size, S)
+        hit = self._shadow_cache.get(key)
+        if hit is None:
+            pad = int(math.ceil(3 * SHADOW_SIGMA * S))
+            a = np.pad(pygame.surfarray.array_alpha(ts).T.astype(np.float32) / 255.0, pad)
+            sh = a
+            if cv2 is not None:
+                sh = cv2.GaussianBlur(a, (0, 0), SHADOW_SIGMA * S)
+            sh = sh * (1 - np.roll(a, -int(round(SHADOW_OFFSET * S)), axis=0))
+            hit = (self._rgba_surface(np.clip(np.rint(255 * sh), 0, 255).astype(np.uint8), (0, 0, 0)), pad / S)
+            self._shadow_cache[key] = hit
+            if len(self._shadow_cache) > 64:
+                self._shadow_cache.popitem(last=False)
+        shadow, pad = hit
+        self._blit(surf, shadow, x - pad, y - pad + SHADOW_OFFSET, alpha)
+        self._blit(surf, ts, x, y, 0.9 * alpha)
+
+    def _circle(self, surf, cx, cy, r, rgba):
+        self._poly(surf, CIRCLE_PTS * r + (cx, cy), rgba)
+
     # ── state ────────────────────────────────────────────────────────────
 
     def reset(self):
@@ -569,24 +639,29 @@ class Comma4Screen:
         c = self.clk
         self._primed = False
         self.t = 0.0
+        self._status = StatusFade(c, 0.1)
         # model renderer
         self._ll_torque = FOF(c, 0.0, 0.1)
         self._leads = [self._new_lead(), self._new_lead()]
+        self._stop = _StopPoint(c)
+        self._last_model = None
+        self._visible = 0.0
+        self.has_lead = False
         # hud
         self._set_speed = SET_SPEED_NA
         self._engaged = False
         self._set_speed_changed = -1e9
+        self._personality = ""
+        self._show_personality = False
         self._set_speed_alpha = FOF(c, 0.0, 0.1)
-        self._wheel_alpha = FOF(c, 0.0, 0.05)
-        self._wheel_y = FOF(c, 0.0, 0.1)
-        self._intent_alpha = FOF(c, 0.0, 0.05)
-        self._intent_rot = FOF(c, 0.0, 0.1)
-        self._intent_pre = False
-        self._intent_dir = 0
+        self._personality_alpha = FOF(c, 0.0, 0.1)
+        self._wheel_crit = FOF(c, 0.0, 0.1)
+        self._wheel_angle = FOF(c, 0.0, 0.1)
         self._tq = FOF(c, 0.0, 0.1)
         self._tq_alpha = FOF(c, 0.0, 0.1)
         self._bs_l = FOF(c, 0.0, 0.15)
         self._bs_r = FOF(c, 0.0, 0.15)
+        self._blinker_t = [None, None]
         # alerts
         self._alert_y = Bounce(c, 0.0, 0.1)
         self._alert_alpha = FOF(c, 0.0, 0.05)
@@ -595,19 +670,18 @@ class Comma4Screen:
         self._ts_alpha = FOF(c, 0.0, 0.3)
         self._last_icon_side = None
         # driver monitoring
-        self._dm_fade = FOF(c, 0.0, 0.05)
-        self._dm_color = FOF(c, 1.0, 0.05)
+        self._dm_fade = FOF(c, 0.0, 0.1)
+        self._dm_color = FOF(c, 1.0, 0.1)
+        self._dm_warning = FOF(c, 0.0, 0.1)
         self._dm_pitch = FOF(c, 0.0, 0.05, initialized=False)
         self._dm_yaw = FOF(c, 0.0, 0.05, initialized=False)
         self._dm_rot = FOF(c, 0.0, 0.1, initialized=False)
-        # long indicator
-        self._li_alpha = FOF(c, 0.0, 0.05)
-        self._li_car = (FOF(c, 0.0, 0.1), FOF(c, 0.0, 0.1))
-        self._li_dist = [(FOF(c, 0.0, 0.1), FOF(c, 0.0, 0.1)) for _ in range(3)]
-        self._personality = None
-        self._personality_changed = -HIGHLIGHT_TIME
+        # long indicator: [speed dial, lead/personality icons]
+        self._li_alpha = FOF(c, np.array([0.0 if self.op_long else 1.0, 1.0 if self.op_long else 0.0]), 0.05)
+        self._li_lit = [FOF(c, 0.0, 0.1) for _ in range(4)]
         # confidence ball
-        self._conf = FOF(c, -0.5, 0.5)
+        self._conf = FOF(c, 0.0, 0.5)
+        self._conf_alpha = FOF(c, 1.0, 0.05)
 
     def _new_lead(self):
         c = self.clk
@@ -632,44 +706,56 @@ class Comma4Screen:
         u = f.ui or {}
         m = f.model or {}
         status = f.engage_status or DISENGAGED
-        self._status_cache = status
         wide = cam == "wide"
         v_ego = float(u.get("vEgo", getattr(f, "speed_ms", 0.0)))
         if not self._primed:
             self._prime(u)
+        self._status.update(status, self.t)
 
+        # content (camera view), drawn in content-local coordinates
         video, calib_T = self._transforms(wide, v_ego)
         surf = self._content
         self._camera(surf, frame_rgb, video, wide, status != DISENGAGED)
-        self._model(surf, u, m, status, calib_T)
+        self._model(surf, u, m, calib_T, v_ego)
         if self.tx_fade is not None:
             surf.blit(self.tx_fade, (0, 0))
 
         alert = self._get_alert(u)
         alert_to_render = alert or self._prev_alert
-        drawing_top = self._set_speed_alpha.x > 1e-2
-        self._driver_state(surf, u, status, not drawing_top)
-        self._long_indicator(surf, u, not drawing_top)
         can_draw_top = alert_to_render is None
-        critical = (alert_to_render is not None and alert is not None and
-                    alert_to_render.get("visual") == "steerRequired")
+        tq_hidden = alert_to_render is not None and alert_to_render.get("status") == "critical"
+        showing = alert is not None
+        event = alert["type"].split("/")[0] if showing and alert["type"] else ""
+        warning = (showing and event not in UNCOLORED_ALERTS and
+                   (alert["status"] != "normal" or alert["visual"] == "steerRequired"))
+        wheel_critical = warning and event not in DM_ALERTS
+        dm_warning = (warning and event in DM_ALERTS and
+                      (status != DISENGAGED or bool(u.get("dm_always_on", False))))
+
         self._alert(surf, u, alert)
-        self._hud(surf, u, status, can_draw_top, critical, v_ego)
+        self._hud(surf, u, can_draw_top, tq_hidden, v_ego, event if showing else "")
+        self._confidence_ball(surf, m, status, hidden=showing)
         surf.blit(self._corner_mask, (0, 0))
 
+        # left side panel
+        panel = self._panel
+        panel.fill((0, 0, 0))
+        self._driver_state(panel, u, dm_warning)
+        self._long_indicator(panel, u)
+        self._steering_wheel(panel, u, wheel_critical)
+
         out = self._out
-        out.fill((0, 0, 0))
-        out.blit(surf, (0, 0))
-        self._confidence_ball(out, m, status)
+        out.blit(panel, (0, 0))
+        out.blit(surf, (self.PW, 0))
         return out
 
     def _prime(self, u):
         """First frame after a reset: adopt current state without 'change' flashes
-        (a recording that starts mid-drive doesn't show MAX / highlight pops)."""
+        (a recording that starts mid-drive doesn't show MAX / personality pops)."""
         self._primed = True
         self._engaged = bool(u.get("enabled", False))
         self._set_speed = self._cruise(u)
-        self._personality = PERSONALITY.get(str(u.get("personality", "standard")), 1)
+        self._personality = str(u.get("personality", "") or "")
 
     @staticmethod
     def _cruise(u):
@@ -709,19 +795,24 @@ class Comma4Screen:
         M = np.diag([self.S, self.S, 1.0]) @ video @ np.diag([W / fw, H / fh, 1.0])
         img = cv2.warpAffine(rgb, M[:2], (self.CW, self.H), flags=cv2.INTER_LINEAR,
                              borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+        img = cv2.LUT(img, self._lut)
         if engaged:
-            img = cv2.LUT(cv2.transform(img, self._desat), self._lut_eng)
-        else:
-            img = cv2.LUT(img, self._lut_dis)
+            img = cv2.transform(img, self._desat)
         bgra = cv2.cvtColor(img, cv2.COLOR_RGB2BGRA)
         surf.blit(pygame.image.frombuffer(bgra.tobytes(), (self.CW, self.H), "BGRA"), (0, 0))
 
     # ── model renderer ───────────────────────────────────────────────────
 
-    def _map_line(self, T, line, y_off, z_off, max_idx, allow_invert=True):
+    def _map_line(self, T, line, y_off, z_off, max_idx, max_dist, allow_invert=True):
         if line is None or len(line) == 0:
             return None
-        pts = np.asarray(line, dtype=np.float64)[:max_idx + 1]
+        line = np.asarray(line, dtype=np.float64)
+        pts = line[:max_idx + 1]
+        if 0 < max_idx < line.shape[0] - 1:   # smooth end at max_dist
+            p0, p1 = line[max_idx], line[max_idx + 1]
+            iy = np.interp(max_dist, [p0[0], p1[0]], [p0[1], p1[1]])
+            iz = np.interp(max_dist, [p0[0], p1[0]], [p0[2], p1[2]])
+            pts = np.vstack((pts, [max_dist, iy, iz]))
         pts = pts[pts[:, 0] >= 0]
         if pts.shape[0] == 0:
             return None
@@ -757,10 +848,10 @@ class Comma4Screen:
         idx = np.where(np.asarray(xs) <= dist)[0]
         return int(idx[-1]) if idx.size else 0
 
-    def _ll_color(self, prob, adjacent, left, status):
-        alpha = float(np.clip(prob, 0.0, 0.7))
+    def _ll_color(self, prob, adjacent, left):
+        alpha = float(np.clip(prob, 0.0, 0.7)) * self._visible
         if adjacent:
-            base = LANE_LINE_COLORS.get(status, LANE_LINE_COLORS[DISENGAGED])
+            base = self._status.color(LANE_LINE_COLORS)
             color = (base[0], base[1], base[2], int(alpha * 255))
             torque = self._ll_torque.x
             if abs(torque) > 0.6 and (left == (torque > 0)):
@@ -768,15 +859,17 @@ class Comma4Screen:
                                      float(np.interp(abs(torque), [0.6, 0.8], [0.0, 1.0])))
         else:
             color = (255, 255, 255, int(alpha * 255))
-        if status == DISENGAGED:
-            color = (0, 0, 0, int(alpha * 255))
         return color
 
-    def _model(self, surf, u, m, status, T):
+    def _model(self, surf, u, m, T, v_ego):
+        self.has_lead = False
         self._ll_torque.update(-float(u.get("out_torque", 0.0)))
         path = m.get("path")
+        model_updated = m is not self._last_model
+        self._last_model = m
         if path is None or len(path) == 0:
             self._leads = [self._new_lead(), self._new_lead()]
+            self._stop = _StopPoint(self.clk)
             return
         path = np.asarray(path, dtype=np.float64)
         lanes = m.get("lanes") or []
@@ -789,52 +882,50 @@ class Comma4Screen:
         ref_x = lanes[0][:, 0] if len(lanes) and len(lanes[0]) else path[:, 0]
         max_idx = self._len_idx(ref_x, max_dist)
 
-        lane_polys = []
-        lwf = 0.12
-        for i, ln in enumerate(lanes[:4]):
-            if i in (1, 2):
-                lwf = 0.16
-            p = probs[i] if i < len(probs) else 0.0
-            lane_polys.append(self._map_line(T, ln, lwf * p, 0.0, max_idx))
-        edge_polys = [self._map_line(T, e, lwf, 0.0, max_idx) for e in edges[:2]]
-
-        if u.get("lead1_present"):
-            lead_d = float(u.get("lead1_dRel", 0.0)) * 2.0
-            max_dist = float(np.clip(lead_d - min(lead_d * 0.35, 10.0), 0.0, max_dist))
-        pidx = self._len_idx(path[:, 0], max_dist)
-        path_poly = self._map_line(T, path, 0.9, self.height, pidx, allow_invert=False)
-
-        if status != DISENGAGED:
-            for i, poly in enumerate(lane_polys):
-                if poly is None:
-                    continue
+        self._visible = 1.0 - self._status.w(DISENGAGED)
+        if self._visible > 1e-2:
+            for i, ln in enumerate(lanes[:4]):
                 p = probs[i] if i < len(probs) else 0.0
-                self._poly(surf, poly, self._ll_color(p, i in (1, 2), i in (0, 1), status))
-            for i, poly in enumerate(edge_polys):
-                if poly is None:
-                    continue
-                sd = stds[i] if i < len(stds) else 1.0
-                adj_p = probs[i + 1] if i + 1 < len(probs) else 0.0
-                self._poly(surf, poly, self._ll_color(1.0 - sd, adj_p < 0.25, i == 0, status))
+                poly = self._map_line(T, ln, LANE_LINE_WIDTHS[i] * p, 0.0, max_idx, max_dist)
+                if poly is not None:
+                    self._poly(surf, poly, self._ll_color(p, i in (1, 2), i in (0, 1)))
+            for i, e in enumerate(edges[:2]):
+                poly = self._map_line(T, e, ROAD_EDGE_WIDTH, 0.0, max_idx, max_dist)
+                if poly is not None:
+                    sd = stds[i] if i < len(stds) else 1.0
+                    adj_p = probs[i + 1] if i + 1 < len(probs) else 0.0
+                    self._poly(surf, poly, self._ll_color(1.0 - sd, adj_p < 0.25, i == 0))
+            pdist = max_dist
+            if u.get("lead1_present"):
+                lead_d = float(u.get("lead1_dRel", 0.0)) * 2.0
+                pdist = float(np.clip(lead_d - min(lead_d * 0.35, 10.0), 0.0, max_dist))
+            pidx = self._len_idx(path[:, 0], pdist)
+            path_poly = self._map_line(T, path, PATH_HALF_WIDTH, self.height, pidx, pdist,
+                                       allow_invert=False)
             self._draw_path(surf, path_poly, accel)
 
         if self.op_long:
-            self._update_leads(u, m, path, T, status)
-            for ld in self._leads:
-                if ld["bar"] is not None and ld["fade"].x > 0.002:
-                    self._poly(surf, ld["bar"], (255, 255, 255, int(255 * ld["fade"].x)))
+            self._update_leads(u, m, path, lanes, probs, T, v_ego, model_updated)
+            for ld in (*self._leads, self._stop):
+                fade = ld["fade"].x if isinstance(ld, dict) else ld.fade.x
+                bar = ld["bar"] if isinstance(ld, dict) else ld.bar
+                if bar is not None and fade > 0.002:
+                    self._poly(surf, bar, (255, 255, 255, int(255 * fade)))
         else:
             self._leads = [self._new_lead(), self._new_lead()]
+            self._stop = _StopPoint(self.clk)
 
     def _draw_path(self, surf, poly, accel):
         if poly is None or len(poly) == 0:
             return
-        if self._status_cache == DISENGAGED:
-            self._poly(surf, poly, (0, 0, 0, 90))
-            return
+        vis = self._visible
+
+        def faded(cols):
+            return [(c[0], c[1], c[2], int(round(c[3] * vis))) for c in cols] if vis < 1 else cols
+
         if not self.op_long:
             cols, stops = STOCK_PATH_GRADIENT
-            self._poly(surf, poly, grad=("y", SCREEN_H, 0.0, cols, stops))
+            self._poly(surf, poly, grad=("y", SCREEN_H, 0.0, faded(cols), stops))
             return
         max_len = min(len(poly) // 2, len(accel))
         colors, stops = [], []
@@ -854,11 +945,11 @@ class Comma4Screen:
             stops.append(lin)
             i += 1 + (1 if (i + 2) < max_len else 0)
         if len(colors) > 1:
-            self._poly(surf, poly, grad=("y", SCREEN_H, 0.0, colors[:20], stops[:20]))
+            self._poly(surf, poly, grad=("y", SCREEN_H, 0.0, faded(colors[:20]), stops[:20]))
         else:
-            self._poly(surf, poly, (255, 255, 255, 30))
+            self._poly(surf, poly, (255, 255, 255, int(round(30 * vis))))
 
-    def _update_leads(self, u, m, lane, T, status):
+    def _update_leads(self, u, m, lane, lanes, probs, T, v_ego, model_updated):
         leads_v3 = m.get("leads") or []
         if str(u.get("plan_source", "")) == "e2e" and len(leads_v3) > 1:
             leads = [(p > 0.5, x, -y) for (p, x, y) in leads_v3[:2]]
@@ -870,7 +961,8 @@ class Comma4Screen:
         if leads[0][0] and abs(leads[1][1] - leads[0][1]) < 3.0:
             leads[1] = (False, 0.0, 0.0)
         available = bool(u.get("enabled") or u.get("engageable") or u.get("brakePressed"))
-        opacity = 0.4 if status == DISENGAGED else 0.8
+        self.has_lead = available and (leads[0][0] or leads[1][0])
+        opacity = 0.8 - 0.4 * self._status.w(DISENGAGED)
         for ld, (present, d_rel, y_rel) in zip(self._leads, leads):
             visible = available and present and d_rel < MAX_DRAW_DISTANCE and len(lane) > 0
             if not visible or abs(y_rel - ld["y"].x) > 3.0:
@@ -879,12 +971,32 @@ class Comma4Screen:
             if visible:
                 ld["bar"] = self._lead_bar(lane, T, ld["d"].update(d_rel), ld["y"].update(y_rel))
 
-    def _lead_bar(self, lane, T, d_rel, y_rel):
+        # planned stop (stop sign / red light) with no lead to stop behind
+        sp = self._stop
+        lead_ds = [d for present, d, _ in leads if present]
+        planning = sp.update(m, model_updated, v_ego, self.clk.dt, lead_ds)
+        d_stop = sp.d + RADAR_TO_CAMERA
+        visible = available and planning and d_stop < MAX_DRAW_DISTANCE and len(lane) > 0
+        sp.fade.update(opacity + 0.2 if visible else 0.0)
+        if visible:
+            path_y = np.interp(d_stop, lane[:, 0], lane[:, 1])
+            edge_y = []
+            for k, (flt, default) in enumerate(zip(sp.edges, LANE_EDGES)):
+                line = lanes[k + 1] if k + 1 < len(lanes) else None
+                prob = probs[k + 1] if k + 1 < len(probs) else 0.0
+                if prob > LANE_LINE_PROB and line is not None and len(line):
+                    y = np.interp(d_stop, line[:, 0], line[:, 1]) - path_y
+                else:
+                    y = default
+                edge_y.append(flt.update(float(y)))
+            sp.bar = self._lead_bar(lane, T, d_stop, 0.0, edge_y)
+
+    def _lead_bar(self, lane, T, d_rel, y_rel, edges=(-LEAD_BAR_WIDTH / 2, LEAD_BAR_WIDTH / 2)):
         x = np.array([d_rel, d_rel - min(6.0, 0.25 * d_rel)])
         y = np.interp(x, lane[:, 0], lane[:, 1]) - np.interp(d_rel, lane[:, 0], lane[:, 1]) - y_rel
         z = np.interp(x, lane[:, 0], lane[:, 2]) + self.height
-        corners = np.vstack((np.column_stack((x, y + LEAD_BAR_WIDTH / 2, z)),
-                             np.column_stack((x, y - LEAD_BAR_WIDTH / 2, z))[::-1]))
+        corners = np.vstack((np.column_stack((x, y + edges[0], z)),
+                             np.column_stack((x, y + edges[1], z))[::-1]))
         pts = T @ corners.T
         if np.any(np.abs(pts[2]) < 1e-6):
             return None
@@ -923,7 +1035,7 @@ class Comma4Screen:
         # background
         rgb = ALERT_COLORS.get(alert["status"], ALERT_COLORS["normal"])
         a0 = int(255 * 0.90 * af)
-        if event in ("preLaneChangeLeft", "preLaneChangeRight", "laneChange"):
+        if event in LANE_CHANGE_ALERTS:
             bg_h = round(SCREEN_H * 0.583)
         elif event == "laneChangeBlocked":
             bg_h = round(SCREEN_H * 0.833)
@@ -964,7 +1076,7 @@ class Comma4Screen:
             side = None
 
         ts_w = 104
-        text_x, text_w = ALERT_MARGIN, CONTENT_W - ALERT_MARGIN
+        text_x, text_w = ALERT_MARGIN, CONTENT_W - 2 * ALERT_MARGIN
         if side == "left":
             text_x, text_w = ts_w, CONTENT_W - ALERT_MARGIN - ts_w
         elif side == "right":
@@ -976,12 +1088,16 @@ class Comma4Screen:
         size = 82 if len(t1) <= 12 else (70 if len(t1) <= 16 else 54)
         if side is not None:
             size -= 10
+        if "\n" not in t1 and " " in t1:   # keep one-line titles on one line
+            while (size > ALERT_TITLE_MIN_FONT and
+                   self._measure(t1, "bold", size, ALERT_TITLE_LETTER_SPACING * size) / S > text_w):
+                size -= 2
         y_off = 11 if size >= 70 else 4
         align_right = side == "left"
         lh = 0.86 * 0.9
         y1 = text_y - y_off
-        n1 = self._draw_lines(surf, t1, "bold", size, -0.02 * size, text_x, y1, text_w,
-                              lh, 0.9 * af, align_right)
+        n1 = self._draw_lines(surf, t1, "bold", size, ALERT_TITLE_LETTER_SPACING * size, text_x, y1,
+                              text_w, lh, 0.9 * af, align_right)
         # text 2
         t2 = alert["text2"].lower()
         if t2:
@@ -1009,7 +1125,7 @@ class Comma4Screen:
         lines = self._wrap(text, weight, size, spacing, width * S)
         h = size * FONT_SCALE
         cy = y
-        for i, ln in enumerate(lines):
+        for ln in lines:
             if ln:
                 ts = self._text(ln, weight, size, spacing)
                 lw = self._measure(ln, weight, size, spacing) / S
@@ -1018,120 +1134,156 @@ class Comma4Screen:
             cy += h * lh
         return len(lines)
 
-    # ── driver monitoring (DMoji) ────────────────────────────────────────
+    # ── left panel: driver monitoring (DMoji) ────────────────────────────
 
-    def _driver_state(self, surf, u, status, not_top_icons):
+    def _driver_state(self, panel, u, warning_now):
         has_dm = "dm_active" in u
         active = bool(u.get("dm_active", False))
         rhd = bool(u.get("dm_rhd", False))
         always_on = bool(u.get("dm_always_on", False))
+        dimmed = 0.0 if always_on else self._status.w(DISENGAGED)
         unfull = active and int(u.get("dm_awareness", 100)) < AWARENESS_UNFULL_PERCENT
         pitch_in = float(u.get("dm_pitch", 0.0)) + math.radians(6)
         yaw_in = float(u.get("dm_yaw", 0.0)) * (1 if rhd else -1)
-        should = (not_top_icons and (status != DISENGAGED or always_on) and
-                  str(u.get("alert_size", "none")) in ("none", "") and has_dm)
+        should = dimmed > 0 or has_dm
 
         pitch = self._dm_pitch.update(pitch_in)
         yaw = self._dm_yaw.update(yaw_in)
         rot = math.degrees(math.atan2(pitch * 2, yaw))
         diff = ((rot - self._dm_rot.x + 180) % 360) - 180
         self._dm_rot.update(self._dm_rot.x + diff)
-        fade = self._dm_fade.update(0.0 if not should else (1.0 if active else 0.35))
-        green = self._dm_color.update(0.0 if unfull else 1.0)
+        if not should:
+            fade = self._dm_fade.update(0.0)
+        elif not active:
+            fade = self._dm_fade.update(0.35)
+        else:
+            fade = self._dm_fade.update(1.0 - 0.65 * dimmed)
+        warning = self._dm_warning.update(1.0 if warning_now else 0.0)
+        green = self._dm_color.update(0.0 if (unfull or warning_now) else 1.0)
         if fade < 0.003:
             return
-        x0, y0 = 16, 10
-        self._blit(surf, self.tx_dm_bg, x0, y0, fade)
-        self._blit(surf, self.tx_dm_person, x0 + 4, y0 + 4, 0.9 * fade)
-        if active and self.tx_dm_cone is not None:
-            col = tuple(int(round(CONE_GREEN[k] * green + CONE_ORANGE[k] * (1 - green))) for k in range(3))
-            key = ("cone", col)
-            cone = self._tint_cache.get(key)
-            if cone is None:
-                cone = self._tinted(self.tx_dm_cone, col)
-                if len(self._tint_cache) > 64:
-                    self._tint_cache.clear()
-                self._tint_cache[key] = cone
-            self._blit_rot(surf, cone, x0 + 30, y0 + 30, self._dm_rot.x - 90, fade)
+        size = 60
+        x0, y0 = (SIDE_PANEL_WIDTH - size) / 2, 36 - size / 2
+        px, py = x0 + 4, y0 + 4
+        if self.tx_dm_person is not None:
+            person = self.tx_dm_person
+            if warning > 0.002:
+                person = self._tinted(person, lerp_color(WHITE, ORANGE, warning))
+            self._blit(panel, person, px, py, 0.9 * fade)
+            self._blit(panel, self.tx_dm_person_glow, px, py, 0.9 * fade * warning)
+        if active and dimmed < 1 and self.tx_dm_cone is not None:
+            col = lerp_color(ORANGE, GREEN, green)
+            cone = self._tinted(self.tx_dm_cone, col)
+            self._blit_rot(panel, cone, x0 + size / 2, y0 + size / 2, self._dm_rot.x - 90,
+                           fade * (1 - dimmed))
 
-    # ── longitudinal indicator ───────────────────────────────────────────
+    # ── left panel: longitudinal indicator ───────────────────────────────
 
-    def _long_indicator(self, surf, u, should_draw):
-        if not u.get("enabled") or not self.op_long:
-            self._personality_changed = -HIGHLIGHT_TIME
-            self._li_alpha.x = 0.0
-            return
-        now = self.t
-        visible = should_draw and str(u.get("alert_size", "none")) in ("none", "")
-        alpha = self._li_alpha.update(1.0 if visible else 0.0)
-
-        has_lead = bool(u.get("has_lead", False))
-        e2e = has_lead and str(u.get("plan_source", "")) == "e2e"
-        wf, gf = self._li_car
-        wa = wf.update(0.0 if e2e else (0.9 if has_lead else 0.35))
-        ga = gf.update(1.0 if e2e else 0.0)
-        self._centered(surf, self.tx_car, 100, wa * alpha)
-        self._centered(surf, self.tx_car_green, 100, ga * alpha)
-
+    def _long_indicator(self, panel, u):
+        dial_a, icons_a = self._li_alpha.update(
+            np.array([0.0 if self.op_long else 1.0, 1.0 if self.op_long else 0.0])).tolist()
+        disengaged = self._status.w(DISENGAGED) + self._status.w(LAT_ONLY)
+        self._centered(panel, self.tx_speed_dial, -2, 120,
+                       (0.9 - (0.9 - DIMMED_ICON_ALPHA) * disengaged) * dial_a)
         pers = PERSONALITY.get(str(u.get("personality", "standard")), 1)
-        if self._personality is not None and pers != self._personality:
-            self._personality_changed = now
-        self._personality = pers
-        if not visible and now - self._personality_changed < HIGHLIGHT_TIME:
-            self._personality_changed = now
-        highlight = now - self._personality_changed < HIGHLIGHT_TIME
-        overriding = "gasPressedOverride" in (u.get("names") or [])
-        blink = 0.35 / 0.9 if overriding and now % 0.375 > 0.1875 else 1.0
-        count = pers + 1
-        for i, ((white, green), y, (af, gfl)) in enumerate(zip(self.tx_dist, (122, 136, 152), self._li_dist)):
-            act = af.update(1.0 if i < count else 0.0)
-            ga = gfl.update(1.0 if (highlight and i == count - 1) else 0.0)
-            self._centered(surf, white, y, (0.35 * (1 - act) + 0.9 * (act - ga) * blink) * alpha)
-            self._centered(surf, green, y, ga * blink * alpha)
+        lit_alpha = 0.9 + (0.63 - 0.9) * disengaged
+        for i, ((tex, y), flt) in enumerate(zip(self.li_icons, self._li_lit)):
+            lit = flt.update(float(self.has_lead if i == 0 else i <= pers + 1))
+            self._centered(panel, tex, 0, y, (0.35 + (lit_alpha - 0.35) * lit) * icons_a)
 
-    def _centered(self, surf, tex, y, alpha):
-        if tex is None:
+    def _centered(self, surf, tex, dx, y, alpha):
+        if tex is None or alpha <= 0.002:
             return
         S = self.S
-        self._blit(surf, tex, 46 - tex.get_width() / S / 2, y - tex.get_height() / S / 2, alpha)
+        self._blit(surf, tex, dx + (SIDE_PANEL_WIDTH - tex.get_width() / S) / 2,
+                   y - tex.get_height() / S / 2, alpha)
 
-    # ── HUD ──────────────────────────────────────────────────────────────
+    # ── left panel: steering wheel ───────────────────────────────────────
 
-    def _hud(self, surf, u, status, can_draw_top, critical, v_ego):
+    def _steering_wheel(self, panel, u, critical_now):
+        if self.tx_wheel is None:
+            return
+        st = self._status
+        engaged = st.w(ENGAGED) + st.w(LAT_ONLY)
+        critical = self._wheel_crit.update(1.0 if critical_now else 0.0) * engaged
+        status_color = st.color({ENGAGED: GREEN, OVERRIDE: WHITE, DISENGAGED: WHITE})
+        color = lerp_color(status_color, ORANGE, critical)
+        px = int(SIDE_PANEL_WIDTH / 2)
+        py = int(SCREEN_H - 10 - WHEEL_SIZE / 2)
+        rot = -float(u.get("steeringAngleDeg", 0.0)) * self._wheel_angle.update(1.0)
+        alpha = 1 - (1 - DIMMED_ICON_ALPHA) * st.w(DISENGAGED)
+        self._blit_rot(panel, self._tinted(self.tx_wheel, color), px, py, rot, alpha)
+        self._blit_rot(panel, self.tx_wheel_glow, px, py, rot, alpha * engaged)
+
+    # ── HUD (content) ────────────────────────────────────────────────────
+
+    def _hud(self, surf, u, can_draw_top, tq_hidden, v_ego, event):
         now = self.t
         # state update (hud_renderer._update_state)
+        pers = str(u.get("personality", "") or "")
+        if self._personality and pers != self._personality:
+            self._set_speed_changed = now
+            self._show_personality = True
+        self._personality = pers
         set_speed = self._cruise(u)
         engaged = bool(u.get("enabled", False))
         if (set_speed != self._set_speed and engaged) or (engaged and not self._engaged):
             self._set_speed_changed = now
+            self._show_personality = False
+        if self._engaged and not engaged:
+            self._set_speed_changed = -1e9
         self._engaged = engaged
         self._set_speed = set_speed
         cruise_set = 0 < set_speed < SET_SPEED_NA
         self._bs_l.update(1.0 if u.get("leftBlindspot") else 0.0)
         self._bs_r.update(1.0 if u.get("rightBlindspot") else 0.0)
 
-        self._torque_bar(surf, u, status, v_ego)
+        self._torque_bar(surf, u, tq_hidden, v_ego)
         if cruise_set:
-            self._draw_set_speed(surf, set_speed, now, can_draw_top, engaged)
-        self._steering_wheel(surf, u, status, critical)
+            self._draw_set_speed(surf, set_speed, now, can_draw_top)
         if self.show_blindspot:
             if self._bs_l.x > 0.01:
                 self._blit(surf, self.tx_bs_l, 20, 100, self._bs_l.x)
             if self._bs_r.x > 0.01 and self.tx_bs_r is not None:
                 self._blit(surf, self.tx_bs_r, CONTENT_W - 20 - self.tx_bs_r.get_width() / self.S,
                            100, self._bs_r.x)
+        if self.show_blinkers:
+            self._blinkers(surf, u, event)
 
-    def _draw_set_speed(self, surf, set_speed, now, can_draw_top, engaged):
-        alpha = self._set_speed_alpha.update(
-            1.0 if (0 < now - self._set_speed_changed < SET_SPEED_PERSISTENCE and can_draw_top and engaged)
-            else 0.0)
+    def _blinkers(self, surf, u, event):
+        """sunnypilot 'show turn signals': blinking turn-signal icon in the
+        blind-spot slot while the blinker is on (comma 4 itself only shows one
+        inside lane-change alerts, so those take over while showing)."""
+        S = self.S
+        for k, (on, bs, tex) in enumerate(((u.get("leftBlinker"), self._bs_l.x, self.tx_ts_left),
+                                           (u.get("rightBlinker"), self._bs_r.x, self.tx_ts_right))):
+            if not on or tex is None or event in LANE_CHANGE_ALERTS or event == "laneChangeBlocked" or \
+                    (self.show_blindspot and bs > 0.01):
+                self._blinker_t[k] = None
+                continue
+            t0 = self._blinker_t[k]
+            if t0 is None or self.t < t0:
+                t0 = self._blinker_t[k] = self.t
+            # same 80 BPM flash as the alert icon: full on, then decaying to 0.2
+            ph = (self.t - t0) % TURN_SIGNAL_BLINK_PERIOD
+            a = 0.2 + 1.8 * math.exp(-ph / 0.3)
+            w, h = tex.get_width() / S, tex.get_height() / S
+            x = 20 + (108 - w) / 2 if k == 0 else CONTENT_W - 20 - 108 + (108 - w) / 2
+            self._blit(surf, tex, x, 100 + (128 - h) / 2, min(1.0, a))
+
+    def _draw_set_speed(self, surf, set_speed, now, can_draw_top):
+        visible = 0 < now - self._set_speed_changed < SET_SPEED_PERSISTENCE and can_draw_top
+        alpha = self._set_speed_alpha.update(1.0 if visible and not self._show_personality else 0.0) * \
+            (1 - self._status.w(DISENGAGED))
+        p_alpha = self._personality_alpha.update(1.0 if visible and self._show_personality else 0.0)
+        if p_alpha > 1e-2 and self._personality:
+            self._shadowed_text(surf, self._personality, "bold", 72, 17, 6, p_alpha)
+            self._shadowed_text(surf, "driving personality", "semibold", 36, 17, 88, p_alpha)
         if alpha < 1e-2:
             return
-        self._blit(surf, self._shadow, 0, 0, 0.5 * alpha)
         sp = set_speed if self.is_metric else set_speed * KM_TO_MILE
-        txt = str(int(round(sp)))
-        self._blit(surf, self._text(txt, "bold", 112), 17, -4, 0.9 * alpha)
-        self._blit(surf, self._text("MAX", "semibold", 36), 25, 109, 0.9 * alpha)
+        self._shadowed_text(surf, str(int(round(sp))), "bold", 112, 17, -4, alpha)
+        self._shadowed_text(surf, "MAX", "semibold", 36, 25, 109, alpha)
 
     def _torque_value(self, u, v):
         lat = str(u.get("latType", ""))
@@ -1143,25 +1295,28 @@ class Comma4Screen:
             actual = curv * v ** 2
             diff = des * v ** 2 - actual
             roll = float(u.get("roll", 0.0)) * 9.81 * float(np.interp(v, [5, 15], [0.0, 1.0]))
-            return float(np.clip((actual - roll + diff) / self.max_lat_accel, -1, 1))
-        return -float(u.get("out_torque", 0.0))
+            tq = (actual - roll + diff) / self.max_lat_accel
+        else:
+            tq = -float(u.get("out_torque", 0.0))
+        return float(np.clip(np.nan_to_num(tq), -1, 1))
 
-    def _torque_bar(self, surf, u, status, v):
+    def _torque_bar(self, surf, u, hidden, v):
+        st = self._status
         tq = self._tq.update(self._torque_value(u, v))
         atq = abs(tq)
         offset = float(np.interp(atq, [0.5, 1], [22, 26]))
         height = float(np.interp(atq, [0.5, 1], [14, 56]))
-        la = self._tq_alpha.update(1.0 if status not in (DISENGAGED, LONG_ONLY) else 0.0)
-        bg_alpha = float(np.interp(atq, [0.5, 1.0], [0.25, 0.5]))
+        la = self._tq_alpha.update(0.0 if hidden else 1.0) * (1 - st.w(DISENGAGED) - st.w(LONG_ONLY))
+        la = max(0.0, la)
+        engaged = st.w(ENGAGED) + st.w(LAT_ONLY)
+        bg_alpha = 0.15 + (float(np.interp(atq, [0.5, 1.0], [0.25, 0.5])) - 0.15) * engaged
         bg = (255, 255, 255, int(255 * bg_alpha * la))
-        if status not in (ENGAGED, LAT_ONLY):
-            bg = (255, 255, 255, int(255 * 0.15 * la))
         radius = 1200
         span = la * TORQUE_ANGLE_SPAN
         if span < 0.01:
             return
         mid_r = radius + height / 2
-        cx = CONTENT_W / 2 + 8
+        cx = CONTENT_W / 2
         cy = SCREEN_H + radius - offset
         bg_pts = _arc(mid_r, height, -90 - span / 2, -90 + span / 2, 7.0) + (cx, cy)
         self._poly(surf, bg_pts, bg)
@@ -1174,113 +1329,48 @@ class Comma4Screen:
             else:
                 end_x = cx * (1 - 0.65) + bg_pts[:, 0].max() * 0.65
             f = max(0.0, atq - 0.75) * 4
-            c0 = blend_colors((255, 255, 255, int(255 * 0.9 * la)), (255, 200, 0, int(255 * la)), f)
-            c1 = blend_colors((255, 255, 255, int(255 * 0.9 * la)), (255, 115, 0, int(255 * la)), f)
-            if status not in (ENGAGED, LAT_ONLY):
-                c0 = c1 = (255, 255, 255, int(255 * 0.35 * la))
-            self._poly(surf, sl_pts, grad=("x", cx, end_x, [c0, c1], [0.0, 1.0]))
+            start = blend_colors((255, 255, 255, int(255 * 0.9 * la)), (255, 115, 0, int(255 * la)), f)
+            end = blend_colors((255, 255, 255, int(255 * 0.9 * la)), (255, 200, 0, int(255 * la)), f)
+            dimmed = (255, 255, 255, int(255 * 0.35 * la))
+            start, end = blend_colors(dimmed, start, engaged), blend_colors(dimmed, end, engaged)
+            self._poly(surf, sl_pts, grad=("x", cx, end_x, [start, end], [0.0, 1.0]))
 
         if atq < 0.5:
             dot_y = SCREEN_H - offset - height / 2
-            self._circle(surf, cx, dot_y, 5, (182, 182, 182, int(255 * 0.9 * la)))
+            self._circle(surf, int(cx), int(dot_y), 5, (182, 182, 182, int(255 * 0.9 * la)))
 
-    def _circle(self, surf, cx, cy, r, rgba):
-        n = 24
-        ang = np.linspace(0, 2 * math.pi, n, endpoint=False)
-        self._poly(surf, np.c_[cx + r * np.cos(ang), cy + r * np.sin(ang)], rgba)
+    # ── confidence ball (content, right edge) ────────────────────────────
 
-    def _steering_wheel(self, surf, u, status, critical):
-        bsm = self.show_blindspot and (self._bs_l.x > 0.01 or self._bs_r.x > 0.01)
-        if critical:
-            self._wheel_alpha.update(255)
-            self._wheel_y.update(0)
-        elif status == DISENGAGED or bsm:
-            self._wheel_alpha.update(0)
-            self._wheel_y.update(25)
-        else:
-            self._wheel_alpha.update(255 * 0.9)
-            self._wheel_y.update(0)
-        px = int(21 + 25)
-        py = int(SCREEN_H - 14 - 25 + self._wheel_y.x)
-
-        # turn intent arrow (preLaneChange)
-        names = u.get("names") or []
-        left = "preLaneChangeLeft" in names
-        right = "preLaneChangeRight" in names
-        if left or right:
-            if not self._intent_pre:
-                self._intent_rot.x = 30 if left else -30
-            self._intent_pre = True
-            self._intent_dir = -1 if left else 1
-            self._intent_alpha.update(1)
-            self._intent_rot.update(0)
-        elif "laneChange" in names:
-            self._intent_pre = False
-            self._intent_alpha.update(0)
-            self._intent_rot.update(0 if self._intent_dir == 0 else self._intent_dir * 30)
-        else:
-            self._intent_pre = False
-            self._intent_dir = 0
-            self._intent_alpha.update(0)
-            self._intent_rot.update(0)
-        if self._intent_alpha.x > 1e-2:
-            tex = self.tx_intent_r if self._intent_dir == 1 else self.tx_intent_l
-            self._blit_rot(surf, tex, px, py, self._intent_rot.x, self._intent_alpha.x)
-
-        tex = self.tx_wheel_crit if critical else self.tx_wheel
-        rot = -float(u.get("steeringAngleDeg", 0.0))
-        self._blit_rot(surf, tex, px, py, rot, self._wheel_alpha.x / 255.0)
-        if critical and self.tx_excl is not None:
-            ex = px - 9 / 2 + 25 + 10
-            self._blit(surf, self.tx_excl, ex, py - 22, 1.0)
-
-    # ── confidence ball (side panel) ─────────────────────────────────────
-
-    def _confidence_ball(self, out, m, status):
+    def _confidence_ball(self, surf, m, status, hidden):
         bk = float(m.get("brake_dp", 1.0)) if m else 1.0
         so = float(m.get("steer_dp", 1.0)) if m else 1.0
-        if status == DISENGAGED:
-            self._conf.update(-0.5)
-        elif status == LAT_ONLY:
-            self._conf.update(1 - so)
+        if status == LAT_ONLY:
+            c = self._conf.update(1 - so)
         elif status == LONG_ONLY:
-            self._conf.update(1 - bk)
+            c = self._conf.update(1 - bk)
         else:
-            self._conf.update((1 - bk) * (1 - so))
-        c = self._conf.x
-        r = 24
-        y = (1 - c) * (SCREEN_H - 2 * r) + r
-        if y - r > SCREEN_H:
+            c = self._conf.update(float(status != DISENGAGED) * (1 - bk) * (1 - so))
+        alpha = self._conf_alpha.update(0.0 if hidden else 1.0)
+        if alpha < 1e-2:
             return
-        if status == ENGAGED:
-            if c > 0.5:
-                top, bot = (0, 255, 204), (0, 255, 38)
-            elif c > 0.2:
-                top, bot = (255, 200, 0), (255, 115, 0)
-            else:
-                top, bot = (255, 0, 21), (255, 0, 89)
-        elif status == LAT_ONLY:
-            top = bot = LAT_ONLY_COLOR
-        elif status == LONG_ONLY:
-            top = bot = LONG_ONLY_COLOR
-        elif status == OVERRIDE:
-            top, bot = (255, 255, 255), (82, 82, 82)
+        r, margin = 16, 10
+        cx = CONTENT_W - margin - r
+        cy = (1 - c) * (SCREEN_H - 2 * (r + margin)) + r + margin
+        if c > 0.5:
+            eng = ((0, 255, 204, 255), (0, 255, 38, 255))
+        elif c > 0.2:
+            eng = ((255, 200, 0, 255), (255, 115, 0, 255))
         else:
-            top, bot = (50, 50, 50), (13, 13, 13)
-        ball = self._ball_cache.get((top, bot))
-        if ball is None:
-            R = r * self.S
-            n = int(math.ceil(2 * R)) + 2
-            ys, xs = np.mgrid[0:n, 0:n].astype(np.float32) + 0.5
-            ctr = n / 2
-            d = np.sqrt((xs - ctr) ** 2 + (ys - ctr) ** 2)
-            alpha = np.clip(R - d + 0.5, 0, 1)
-            k = np.clip((ys[:, :1] - (ctr - R)) / (2 * R), 0, 1)
-            rgba = np.empty((n, n, 4), np.uint8)
-            for ch in range(3):
-                rgba[..., 2 - ch] = np.broadcast_to(top[ch] + (bot[ch] - top[ch]) * k, (n, n)).astype(np.uint8)
-            rgba[..., 3] = (alpha * 255).astype(np.uint8)
-            ball = pygame.image.frombuffer(rgba.tobytes(), (n, n), "BGRA").copy()
-            self._ball_cache[(top, bot)] = ball
-        cx = SCREEN_W - r
-        out.blit(ball, ball.get_rect(center=(int(round(cx * self.S)), int(round(y * self.S)))))
+            eng = ((255, 0, 21, 255), (255, 0, 89, 255))
+        ovr = ((255, 255, 255, 255), (82, 82, 82, 255))
+        dis = ((102, 102, 102, 255), (26, 26, 26, 255))
+        top, bot = (self._status.color({ENGAGED: e, OVERRIDE: o, DISENGAGED: d, **MADS_DOT_COLORS})
+                    for e, o, d in zip(eng, ovr, dis))
+        layer_a = round(255 * (1 - (1 - SHADOW_ALPHA) ** (1 / len(SHADOW_QUANTILES))))
+        shadow = (0, 0, 0, int(round(layer_a * alpha)))
+        for z in SHADOW_QUANTILES:
+            self._poly(surf, CIRCLE_PTS * (r + z * SHADOW_SIGMA) + (cx, cy + SHADOW_OFFSET), shadow)
+        top = (top[0], top[1], top[2], int(round(top[3] * alpha)))
+        bot = (bot[0], bot[1], bot[2], int(round(bot[3] * alpha)))
+        self._poly(surf, CIRCLE_PTS * r + (cx, cy),
+                   grad=("y", SCREEN_H - (cy - r), SCREEN_H - (cy + r), [bot, top], [0.0, 1.0]))
