@@ -33,6 +33,12 @@ from typing import List, Tuple
 WINDOW_W = 1440
 WINDOW_H = 936
 FPS = 20
+# Playback speeds; >5x doubles as a live timelapse preview.
+SPEED_STEPS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
+# Live comma 4 screen view size (x the device's 536x240)
+C4_PREVIEW_SCALE = 2.5
+# Export timelapse factors
+TIMELAPSE_STEPS = (1, 2, 4, 8, 16, 32, 64)
 
 # Hardware-accelerated video decode (GPU). On by default; disable with the
 # env var COMMA4_NO_HWACCEL=1 or the --no-gpu flag if a driver misbehaves.
@@ -288,6 +294,39 @@ class RouteDataSource:
         h, w = frame.shape[:2]
         return pygame.image.frombuffer(frame.tobytes(), (w, h), "RGB")
 
+    # ── comma 4 screen support ───────────────────────────────────────────
+
+    def make_screen(self, scale=2.0, camera_mode="auto"):
+        """A Comma4Screen configured for this route (calibration, cameras, long)."""
+        from comma4_screen import Comma4Screen
+        r = self.route
+        return Comma4Screen(r.cam_config, r.calib, op_long=r.op_long,
+                            max_lat_accel=r.max_lat_accel, scale=scale,
+                            camera_mode=camera_mode)
+
+    def camera_array(self, cam, t, exact=False):
+        """Raw RGB frame (numpy) for 'road' | 'wide'. Falls back to the other
+        camera if this route has no video for the requested one."""
+        order = ("wide", "road") if cam == "wide" else ("road", "wide")
+        for c in order:
+            th = self._wide_thread if c == "wide" else self._road_thread
+            if th is None:
+                continue
+            if exact:
+                fr = th.exact(t)
+            else:
+                th.set_target(t)
+                fr = th.frame()
+            return fr, c
+        return None, cam
+
+    def render_screen(self, screen_r, t, dt, exact=False):
+        """Render the comma 4 screen at route time t. Returns a Surface."""
+        f = self.route.get_frame(t)
+        cam = screen_r.choose_camera(f)
+        frame, cam = self.camera_array(cam, t, exact=exact)
+        return screen_r.render(f, frame, cam, dt)
+
 
 # ── Data ─────────────────────────────────────────────────────────────────────
 
@@ -511,8 +550,9 @@ class MenuBar:
         ("Playback", [("playpause", "Play / Pause"), ("restart", "Restart"),
                       ("set_in", "Set In Point"), ("set_out", "Set Out Point"),
                       ("clear_sel", "Clear Selection"),
-                      ("faster", "Speed +"), ("slower", "Speed -")]),
-        ("View", [("toggle_osm", "Location Panel", "osm")]),
+                      ("faster", "Speed + (up to 64x)"), ("slower", "Speed -")]),
+        ("View", [("toggle_c4", "Comma 4 Screen (device view)", "c4"),
+                  ("toggle_osm", "Location Panel", "osm")]),
         ("Export", [("export", "Export Video…")]),
         ("Help", [("help", "Controls & Info")]),
     ]
@@ -555,7 +595,7 @@ class MenuBar:
         if self.open_idx is not None:
             title_rect = self._titles[self.open_idx][0]
             items = self.MENUS[self.open_idx][1]
-            iw = 210
+            iw = 260
             ih = 26
             x0 = title_rect.x
             y0 = MENUBAR_H
@@ -629,17 +669,47 @@ class Renderer:
         self._footer(paused, speed_mult)
         self._controls_hint(paused, speed_mult)
 
+    def draw_comma4(self, state, c4_surf, paused, speed_mult, route_info=None):
+        """View → Comma 4 Screen: the device display, centred and big."""
+        self.screen.fill(BG)
+        self._header(state, route_info)
+        area_top = CONTENT_Y + 6
+        area_bot = scrub_rect().y - 16
+        w, h = c4_surf.get_size()
+        x = (WINDOW_W - w) // 2
+        y = area_top + max(0, (area_bot - area_top - h) // 2)
+        # thin device bezel
+        bezel = pygame.Rect(x - 10, y - 10, w + 20, h + 20)
+        pygame.draw.rect(self.screen, (0, 0, 0), bezel, border_radius=18)
+        pygame.draw.rect(self.screen, (44, 52, 64), bezel, 2, border_radius=18)
+        self.screen.blit(c4_surf, (x, y))
+        cap = self.f_tiny.render("comma 4 screen  (536×240, rendered exactly like the device)",
+                                 True, DIM)
+        self.screen.blit(cap, cap.get_rect(centerx=WINDOW_W // 2, top=bezel.bottom + 6))
+        self._footer(paused, speed_mult)
+        self._controls_hint(paused, speed_mult)
+
     # ── Header ───────────────────────────────────────────────────────────
 
     def _header(self, st: DrivingState, route_info=None):
         y = MENUBAR_H + 8
         # Left: "UI ALT" + timestamp
+        clip = route_info.get("clip") if route_info else None
+        lapse = route_info.get("timelapse", 1) if route_info else 1
         mode_label = "ROUTE" if route_info else "UI ALT"
+        if clip:
+            mode_label = "CLIP"
+        if lapse and lapse > 1:
+            mode_label += f"  •  TIMELAPSE {lapse}x"
         ui_lbl = self.f_small.render(mode_label, True, GREEN_T)
         self.screen.blit(ui_lbl, (MARGIN, y))
-        mins = int(st.timestamp) // 60
-        secs = int(st.timestamp) % 60
-        total = int(st.timestamp)
+        # In an exported clip, time is relative to the clip start so nothing
+        # hints at the rest of the drive.
+        shown = st.timestamp - clip[0] if clip else st.timestamp
+        shown = max(0.0, shown)
+        mins = int(shown) // 60
+        secs = int(shown) % 60
+        total = int(shown)
         ts = self.f_med.render(f"{mins:02d}:{secs:02d} • {total}s", True, WHITE)
         self.screen.blit(ts, (MARGIN, y + 18))
 
@@ -658,10 +728,12 @@ class Renderer:
                     model_line += f"  ({runner})"
             else:
                 model_line = "model: (not in log)"
+            extent = (f"clip  {_fmt_t(clip[1] - clip[0])}" if clip
+                      else f"{segs} segments  •  {dur:.0f}s total")
             lines = [
                 (f"comma 4  •  {car}", WHITE),
                 (os.path.basename(route_dir), CYAN_T),
-                (f"{segs} segments  •  {dur:.0f}s total", DIM),
+                (extent, DIM),
                 (model_line, GREEN_T if model else DIM),
                 ("openpilot route playback", DIM),
             ]
@@ -1544,8 +1616,8 @@ class Renderer:
         if paused:
             status_parts.append("PAUSED")
         if abs(speed - 1.0) > 0.01:
-            status_parts.append(f"{speed:.1f}x")
-        status_parts.append("Menus at top  •  Space play  •  drag timeline to scrub")
+            status_parts.append(f"{speed:g}x")
+        status_parts.append("Menus at top  •  Space play  •  C comma 4 screen  •  drag timeline to scrub")
         status = "  •  ".join(status_parts)
         st = self.f_tiny.render(status, True, (80, 90, 105))
         self.screen.blit(st, (WINDOW_W - st.get_width() - MARGIN, y + 22))
@@ -1642,23 +1714,116 @@ def gpu_encoder():
 @dataclass
 class ExportConfig:
     out_path: str = ""
-    content: str = "dashboard"   # "dashboard" | "camera"
-    camera: str = "road"         # for content=="camera": "road" | "wide"
+    content: str = "comma4"      # "comma4" (device screen) | "dashboard"
+    camera: str = "auto"         # comma4: "auto" (switches like the device) | "road" | "wide"
+    c4_scale: int = 3            # comma4 resolution: 536x240 * c4_scale
     use_gpu: bool = True
     show_osm: bool = True
     scale: int = 2               # supersample factor for dashboard export
     t_start: float = 0.0
     t_end: float = 0.0           # 0 => full route
+    speed: int = 1               # timelapse factor (1 = real time)
     max_perf: bool = True        # use all CPU/GPU for fastest render
     all_cores: bool = False      # multi-process render across all CPU cores
 
 
-def _default_export_path(route_dir):
+def _default_export_path(route_dir, content="comma4", speed=1):
     base = os.path.basename(os.path.normpath(route_dir)) if route_dir else "comma4"
     docs = os.path.join(os.path.expanduser("~"), "Desktop")
     if not os.path.isdir(docs):
         docs = os.path.expanduser("~")
-    return os.path.join(docs, f"{base}_comma4viz.mp4")
+    tag = "comma4screen" if content == "comma4" else "comma4viz"
+    if speed and speed > 1:
+        tag += f"_timelapse{speed}x"
+    return os.path.join(docs, f"{base}_{tag}.mp4")
+
+
+def _clip_track(track, t0, t1):
+    """GPS trace limited to [t0, t1] so a clip never reveals the whole drive."""
+    return [p for p in (track or []) if t0 <= p[0] <= t1]
+
+
+class _ClipRenderer:
+    """Turns an ExportConfig + time range into encoded-ready RGB frames.
+
+    Shared by the single-process and the all-cores exporters. Output frame i
+    shows route time t0 + i*speed/FPS, so a timelapse is just a bigger step
+    (the comma 4 screen's animations integrate over that same route time).
+    For a partial range everything shown is cropped to the clip: the GPS
+    trace, the header clock (clip-relative) and the drive length.
+    """
+
+    def __init__(self, screen, source, route_info, cfg, t0, t1, max_time):
+        self.cfg = cfg
+        self.source = source
+        self.t0, self.t1 = t0, t1
+        self.speed = max(1, int(cfg.speed or 1))
+        self.step = self.speed / FPS
+        self.total = max(1, int((t1 - t0) / self.step))
+        partial = t0 > 0.05 or t1 < max_time - 0.05
+        self.info = dict(route_info or {})
+        self.info["timelapse"] = self.speed
+        if partial:
+            self.info["clip"] = (t0, t1)
+        full_track = getattr(getattr(source, "route", None), "gps_track", None) or []
+        self.track = _clip_track(full_track, t0, t1) if partial else full_track
+        self._cam = "road"
+        if cfg.content == "comma4":
+            self.c4 = source.make_screen(scale=cfg.c4_scale, camera_mode=cfg.camera)
+            self.renderer = None
+            self.src_w, self.src_h = self.c4.W, self.c4.H
+            self.out_w, self.out_h = self.src_w, self.src_h
+        else:
+            self.c4 = None
+            self.screen = screen
+            self.renderer = Renderer(screen)
+            self.renderer.show_osm = cfg.show_osm
+            self.src_w, self.src_h = WINDOW_W, WINDOW_H
+            self.out_w, self.out_h = WINDOW_W * cfg.scale, WINDOW_H * cfg.scale
+        self.last_surface = None
+
+    def time(self, i):
+        return self.t0 + i * self.step
+
+    def fetch(self, i, video=True):
+        """Decode what frame i needs (runs on the decode-ahead thread)."""
+        t = self.time(i)
+        if self.c4 is not None:
+            from comma4_screen import pick_camera
+            f = self.source.route.get_frame(t)
+            v = float((f.ui or {}).get("vEgo", f.speed_ms))
+            self._cam = pick_camera(self.cfg.camera, self.c4.op_long, v, self._cam)
+            if not video:
+                return (None, self._cam)
+            return self.source.camera_array(self._cam, t, exact=True)
+        if not video:
+            return (None, None)
+        return (self.source.get_road_frame_exact(t), self.source.get_wide_frame_exact(t))
+
+    def render(self, i, payload):
+        """Render frame i; returns raw RGB bytes for ffmpeg."""
+        t = self.time(i)
+        if self.c4 is not None:
+            frame, cam = payload
+            f = self.source.route.get_frame(t)
+            surf = self.c4.render(f, frame, cam, self.step)
+            self.last_surface = surf
+            return pygame.image.tostring(surf, "RGB")
+        rf, wf = payload
+        state = self.source.generate(t)
+        state.gps_track = self.track
+        self.renderer.draw(state, False, float(self.speed), rf, wf, self.info)
+        self.last_surface = None
+        return pygame.image.tostring(self.screen, "RGB")
+
+    def ffmpeg_input(self):
+        return [_ffmpeg_exe(), "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                "-s", f"{self.src_w}x{self.src_h}", "-r", str(FPS), "-i", "-"]
+
+    def scale_filter(self, flags="lanczos"):
+        if (self.out_w, self.out_h) != (self.src_w, self.src_h):
+            return ["-vf", f"scale={self.out_w}:{self.out_h}:flags={flags}"]
+        return []
 
 
 def _encoder_args(use_gpu, max_perf=True):
@@ -1679,63 +1844,42 @@ def _encoder_args(use_gpu, max_perf=True):
 
 
 def _render_chunk_worker(task):
-    """Worker process: render a time-chunk of a route to a temp mp4.
+    """Worker process: render frames [i0, i1) of a clip to a temp mp4.
 
     Each worker loads its own route + decoders (processes can't share them) and
     encodes its slice with libx264 veryfast so chunks concat without re-encoding.
+    comma 4 screen chunks pre-roll a few seconds (without video) so animation
+    state at the chunk seam matches a continuous render.
     Puts frame-progress ints on the queue. Returns (idx, out_path) or (idx, None).
     """
     import os as _os
     _os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     _os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
     import subprocess
-    (idx, route_dir, route_info, cfg_d, c_t0, c_t1,
-     src_w, src_h, out_w, out_h, tmp_path, q) = task
+    (idx, route_dir, route_info, cfg_d, t0, t1, max_time, i0, i1, tmp_path, q) = task
     try:
         pygame.init()
-        screen = pygame.display.set_mode((src_w, src_h))
+        screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
         cfg = ExportConfig(**cfg_d)
         source = RouteDataSource(route_dir, use_hw=cfg.use_gpu)
-        renderer = Renderer(screen)
-        renderer.show_osm = cfg.show_osm
-        renderer.map_tiles = False  # avoid per-worker network stalls
-        export_proj = None
-        cam_surf = None
-        if cfg.content == "camera":
-            export_proj = Projector(source.route.calib, src_w, src_h, source.route.cam_config)
-            cam_surf = pygame.Surface((src_w, src_h))
+        cr = _ClipRenderer(screen, source, route_info, cfg, t0, t1, max_time)
+        if cr.renderer is not None:
+            cr.renderer.map_tiles = False  # avoid per-worker network stalls
 
-        cmd = [_ffmpeg_exe(), "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-               "-s", f"{src_w}x{src_h}", "-r", str(FPS), "-i", "-"]
-        if (out_w, out_h) != (src_w, src_h):
-            cmd += ["-vf", f"scale={out_w}:{out_h}:flags=bilinear"]
+        cmd = cr.ffmpeg_input() + cr.scale_filter("bilinear")
         cmd += ["-threads", "1", "-c:v", "libx264", "-preset", "veryfast",
                 "-crf", "18", "-pix_fmt", "yuv420p", tmp_path]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        n = int(round((c_t1 - c_t0) * FPS))
-        for i in range(n):
-            t = c_t0 + i / FPS
-            state = source.generate(t)
-            rf = source.get_road_frame_exact(t)
-            wf = source.get_wide_frame_exact(t)
-            if cfg.content == "camera":
-                wide = cfg.camera == "wide"
-                vid = wf if wide else rf
-                if vid is not None:
-                    cam_surf.blit(pygame.transform.scale(vid, (src_w, src_h)), (0, 0))
-                else:
-                    cam_surf.fill((16, 20, 28))
-                state.projector = export_proj
-                renderer._camera_overlays(cam_surf, src_w, src_h,
-                                          1.4 if wide else 1.0, state,
-                                          "WIDE" if wide else "ROAD")
-                proc.stdin.write(pygame.image.tostring(cam_surf, "RGB"))
-            else:
-                renderer.draw(state, False, 1.0, rf, wf, route_info)
-                proc.stdin.write(pygame.image.tostring(screen, "RGB"))
-            if q is not None and i % 3 == 0:
+        if cr.c4 is not None and i0 > 0:
+            pre = min(i0, max(2, int(round(4.0 / cr.step))), 80)
+            for j in range(i0 - pre, i0):
+                cr.render(j, cr.fetch(j, video=False))
+
+        for n, i in enumerate(range(i0, i1)):
+            proc.stdin.write(cr.render(i, cr.fetch(i)))
+            if q is not None and n % 3 == 2:
                 try:
                     q.put(3)
                 except Exception:
@@ -1745,7 +1889,15 @@ def _render_chunk_worker(task):
         pygame.quit()
         return (idx, tmp_path if proc.returncode in (0, None) else None)
     except Exception:
+        import traceback
+        traceback.print_exc()
         return (idx, None)
+
+
+def _export_range(cfg, max_time):
+    t0 = max(0.0, cfg.t_start)
+    t1 = cfg.t_end if cfg.t_end > t0 else max_time
+    return t0, min(t1, max_time)
 
 
 def export_route_parallel(screen, source, route_info, max_time, cfg: ExportConfig):
@@ -1754,20 +1906,13 @@ def export_route_parallel(screen, source, route_info, max_time, cfg: ExportConfi
     import subprocess, tempfile, time as _time
 
     route_dir = source.route.route_dir
-    t0 = max(0.0, cfg.t_start)
-    t1 = cfg.t_end if cfg.t_end > t0 else max_time
-    if cfg.content == "camera":
-        nW, nH, _ = source.route.cam_config["wide" if cfg.camera == "wide" else "narrow"]
-        src_w = out_w = 1920
-        src_h = out_h = int(round(out_w * nH / nW / 2) * 2)
-    else:
-        src_w, src_h = WINDOW_W, WINDOW_H
-        out_w, out_h = WINDOW_W * cfg.scale, WINDOW_H * cfg.scale
+    t0, t1 = _export_range(cfg, max_time)
+    step = max(1, int(cfg.speed or 1)) / FPS
+    total_frames = max(1, int((t1 - t0) / step))
 
     ncpu = max(2, min(mp.cpu_count(), 8))
-    total_frames = max(1, int((t1 - t0) * FPS))
     nchunks = min(ncpu, max(1, total_frames // 20))
-    bounds = [t0 + (t1 - t0) * k / nchunks for k in range(nchunks + 1)]
+    edges = [round(total_frames * k / nchunks) for k in range(nchunks + 1)]
 
     # 'spawn' = fresh processes (fork-after-SDL-init hangs); works in the frozen exe too.
     ctx = mp.get_context("spawn")
@@ -1778,8 +1923,8 @@ def export_route_parallel(screen, source, route_info, max_time, cfg: ExportConfi
     cfg_d = cfg.__dict__.copy()
     for k in range(nchunks):
         tmp_path = os.path.join(tmpdir, f"chunk_{k:03d}.mp4")
-        tasks.append((k, route_dir, route_info, cfg_d, bounds[k], bounds[k + 1],
-                      src_w, src_h, out_w, out_h, tmp_path, q))
+        tasks.append((k, route_dir, route_info, cfg_d, t0, t1, max_time,
+                      edges[k], edges[k + 1], tmp_path, q))
 
     start = _time.time()
     pool = ctx.Pool(processes=nchunks)
@@ -1803,7 +1948,6 @@ def export_route_parallel(screen, source, route_info, max_time, cfg: ExportConfi
         _loading_screen(screen, "Exporting (all cores)…",
                         f"{done}/{total_frames} frames   {nchunks} cores   "
                         f"elapsed {int(elapsed)}s   ETA {int(eta)}s", frac)
-        pygame.display.flip()
         _time.sleep(0.1)
 
     results = result.get()
@@ -1829,6 +1973,8 @@ def export_route(screen, source, route_info, max_time, cfg: ExportConfig):
     """Render a route (or a range) to mp4 per the ExportConfig. Returns (ok, msg)."""
     import subprocess, time as _time
 
+    if cfg.content not in ("comma4", "dashboard"):
+        cfg.content = "comma4"
     if cfg.all_cores and hasattr(source, "route"):
         try:
             ok, msg = export_route_parallel(screen, source, route_info, max_time, cfg)
@@ -1838,27 +1984,12 @@ def export_route(screen, source, route_info, max_time, cfg: ExportConfig):
         except Exception:
             pass
 
-    t0 = max(0.0, cfg.t_start)
-    t1 = cfg.t_end if cfg.t_end > t0 else max_time
-
-    # Output geometry + a per-size projector for camera-only ("sim recording").
-    if cfg.content == "camera":
-        cam_cfg = source.route.cam_config
-        nW, nH, _ = cam_cfg["wide" if cfg.camera == "wide" else "narrow"]
-        out_w = 1920
-        out_h = int(round(out_w * nH / nW / 2) * 2)
-        src_w, src_h = out_w, out_h
-        export_proj = Projector(source.route.calib, out_w, out_h, cam_cfg)
-    else:
-        src_w, src_h = WINDOW_W, WINDOW_H
-        out_w, out_h = WINDOW_W * cfg.scale, WINDOW_H * cfg.scale
-        export_proj = None
+    t0, t1 = _export_range(cfg, max_time)
+    cr = _ClipRenderer(screen, source, route_info, cfg, t0, t1, max_time)
+    total = cr.total
 
     codec, enc_label = _encoder_args(cfg.use_gpu, cfg.max_perf)
-    cmd = [_ffmpeg_exe(), "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{src_w}x{src_h}", "-r", str(FPS), "-i", "-"]
-    if (out_w, out_h) != (src_w, src_h):
-        cmd += ["-vf", f"scale={out_w}:{out_h}:flags=lanczos"]
+    cmd = cr.ffmpeg_input() + cr.scale_filter("lanczos")
     cmd += codec + ["-pix_fmt", "yuv420p", cfg.out_path]
 
     try:
@@ -1867,55 +1998,32 @@ def export_route(screen, source, route_info, max_time, cfg: ExportConfig):
     except Exception as e:
         return False, f"ffmpeg not available: {e}"
 
-    renderer = Renderer(screen)
-    renderer.show_osm = cfg.show_osm
-    cam_surf = pygame.Surface((src_w, src_h)) if cfg.content == "camera" else None
-
-    total = max(1, int((t1 - t0) * FPS))
     start_wall = _time.time()
 
     # Decode-ahead producer so GPU decode overlaps CPU render + GPU encode.
     import queue as _queue, threading as _threading
-    need_road = cfg.content != "camera" or cfg.camera == "road"
-    need_wide = cfg.content != "camera" or cfg.camera == "wide"
     fq = _queue.Queue(maxsize=16)
     stop_flag = {"stop": False}
 
     def _producer():
-        for i in range(total + 1):
-            if stop_flag["stop"]:
-                break
-            t = t0 + i / FPS
-            rf = source.get_road_frame_exact(t) if need_road else None
-            wf = source.get_wide_frame_exact(t) if need_wide else None
-            fq.put((i, t, rf, wf))
-        fq.put(None)
+        try:
+            for i in range(total):
+                if stop_flag["stop"]:
+                    break
+                fq.put((i, cr.fetch(i)))
+        finally:
+            fq.put(None)
 
     _threading.Thread(target=_producer, daemon=True).start()
+    lapse = f"   timelapse {cr.speed}x" if cr.speed > 1 else ""
 
     try:
         while True:
             item = fq.get()
             if item is None:
                 break
-            i, t, rf, wf = item
-            state = source.generate(t)
-
-            if cfg.content == "camera":
-                wide = cfg.camera == "wide"
-                vid = wf if wide else rf
-                if vid is not None:
-                    cam_surf.blit(pygame.transform.scale(vid, (src_w, src_h)), (0, 0))
-                else:
-                    cam_surf.fill((16, 20, 28))
-                state.projector = export_proj
-                renderer._camera_overlays(cam_surf, src_w, src_h,
-                                          1.4 if wide else 1.0, state,
-                                          "WIDE" if wide else "ROAD")
-                proc.stdin.write(pygame.image.tostring(cam_surf, "RGB"))
-            else:
-                renderer.draw(state, False, 1.0, rf, wf, route_info)
-                proc.stdin.write(pygame.image.tostring(screen, "RGB"))
+            i, payload = item
+            proc.stdin.write(cr.render(i, payload))
 
             if i % 2 == 0:
                 for ev in pygame.event.get():
@@ -1936,12 +2044,11 @@ def export_route(screen, source, route_info, max_time, cfg: ExportConfig):
                 else:
                     eta_s = "ETA estimating…"
                 fps_now = i / elapsed if elapsed > 0.5 else 0
-                clip_s = (t1 - t0)
-                msg = (f"frame {i}/{total}  ({_fmt_t(t - t0)} / {_fmt_t(clip_s)})   "
+                t_now = cr.time(i)
+                msg = (f"frame {i}/{total}  ({_fmt_t(t_now - t0)} / {_fmt_t(t1 - t0)} of drive){lapse}   "
                        f"{enc_label}   {fps_now:.0f} fps   "
                        f"elapsed {int(elapsed)}s   {eta_s}")
-                _loading_screen(screen, "Exporting video…", msg, frac)
-                pygame.display.flip()
+                _loading_screen(screen, "Exporting video…", msg, frac, preview=cr.last_surface)
         proc.stdin.close()
         proc.wait()
     except BrokenPipeError:
@@ -2032,7 +2139,7 @@ def _draw_button(screen, font, text, rect, mouse_pos, color=CAM_BORDER):
     return hovered
 
 
-def _loading_screen(screen, title, message="", frac=None):
+def _loading_screen(screen, title, message="", frac=None, preview=None):
     """Show a loading screen with a progress bar.
 
     frac in [0,1] draws a determinate bar; None draws an indeterminate sweep.
@@ -2071,6 +2178,12 @@ def _loading_screen(screen, title, message="", frac=None):
         m = f_sm.render(message, True, DIM)
         screen.blit(m, m.get_rect(centerx=cx, top=by + bh + 34))
 
+    if preview is not None:
+        pw = min(670, WINDOW_W - 80)
+        ph = int(pw * preview.get_height() / max(1, preview.get_width()))
+        thumb = pygame.transform.smoothscale(preview, (pw, ph))
+        screen.blit(thumb, thumb.get_rect(centerx=cx, top=by + bh + 70))
+
     pygame.display.flip()
 
 
@@ -2082,47 +2195,62 @@ def export_dialog(screen, route_dir, max_time, sel_start=None, sel_end=None):
     f_sm = pygame.font.SysFont("DejaVu Sans", 16)
 
     cfg = ExportConfig(out_path=_default_export_path(route_dir))
+    custom_path = False
     enc = gpu_encoder()
     has_sel = sel_start is not None and sel_end is not None and sel_end > sel_start
     use_sel = has_sel
 
     cx = WINDOW_W // 2
-    col_x = cx - 230
-    val_x = cx + 20
+    col_x = cx - 300
+    val_x = cx - 60
     row_h = 46
-    y0 = 180
+    y0 = 150
+    cam_labels = {"auto": "Auto  (switches road/wide like the device)",
+                  "road": "Road (narrow) only", "wide": "Wide only"}
+
+    def clip_len():
+        return (sel_end - sel_start) if use_sel else max_time
 
     def rows():
-        r = [
-            ("Content", "Dashboard" if cfg.content == "dashboard" else "Camera only (sim recording)"),
-        ]
-        if cfg.content == "camera":
-            r.append(("Camera", "Road (narrow)" if cfg.camera == "road" else "Wide"))
+        if cfg.content == "comma4":
+            r = [("Content", "Comma 4 screen  (device screen recording)"),
+                 ("Camera", cam_labels[cfg.camera]),
+                 ("Resolution", f"{536 * cfg.c4_scale}×{240 * cfg.c4_scale}  ({cfg.c4_scale}x device)")]
         else:
-            r.append(("Supersample", f"{cfg.scale}x"))
+            r = [("Content", "Dashboard  (all panels)"),
+                 ("Supersample", f"{cfg.scale}x")]
         if has_sel:
-            range_val = (f"Selection  {_fmt_t(sel_start)}–{_fmt_t(sel_end)}"
+            range_val = (f"Selection  {_fmt_t(sel_start)}–{_fmt_t(sel_end)}  (nothing outside it shown)"
                          if use_sel else "Full drive  (click for selection)")
         else:
             range_val = "Full drive  —  set In/Out first (Playback menu)"
+        r.append(("Range", range_val))
+        if cfg.speed <= 1:
+            r.append(("Speed", "Real time (1x)  —  click for timelapse"))
+        else:
+            r.append(("Speed", f"Timelapse {cfg.speed}x  →  {_fmt_t(clip_len() / cfg.speed)} video"))
         r += [
-            ("Range", range_val),
             ("Encoder", f"GPU  ({enc})" if (cfg.use_gpu and enc) else ("GPU (none found → CPU)" if cfg.use_gpu else "CPU (x264)")),
             ("Performance",
              "Max — ALL CORES  (fastest, PC very busy)" if cfg.all_cores
              else ("Max  (GPU + fast preset)" if cfg.max_perf else "Balanced")),
-            ("Location overlay", "On" if cfg.show_osm else "Off  (privacy)"),
-            ("Save to", _shorten_path(cfg.out_path)),
         ]
+        if cfg.content == "dashboard":
+            r.append(("Location overlay", "On" if cfg.show_osm else "Off  (privacy)"))
+        r.append(("Save to", _shorten_path(cfg.out_path, 52)))
         return r
 
-    start_rect = pygame.Rect(cx - 230, y0 + 8 * row_h + 10, 210, 46)
-    cancel_rect = pygame.Rect(cx + 20, y0 + 8 * row_h + 10, 210, 46)
+    def refresh_path():
+        if not custom_path:
+            cfg.out_path = _default_export_path(route_dir, cfg.content, cfg.speed)
 
     while True:
         mouse = pygame.mouse.get_pos()
         rlist = rows()
-        row_rects = [pygame.Rect(val_x, y0 + i * row_h - 4, 440, row_h - 8) for i in range(len(rlist))]
+        row_rects = [pygame.Rect(val_x, y0 + i * row_h - 4, 560, row_h - 8) for i in range(len(rlist))]
+        by = y0 + len(rlist) * row_h + 14
+        start_rect = pygame.Rect(cx - 230, by, 210, 46)
+        cancel_rect = pygame.Rect(cx + 20, by, 210, 46)
 
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
@@ -2134,13 +2262,21 @@ def export_dialog(screen, route_dir, max_time, sel_start=None, sel_end=None):
                     if rr.collidepoint(ev.pos):
                         label = rlist[i][0]
                         if label == "Content":
-                            cfg.content = "camera" if cfg.content == "dashboard" else "dashboard"
+                            cfg.content = "dashboard" if cfg.content == "comma4" else "comma4"
+                            refresh_path()
                         elif label == "Camera":
-                            cfg.camera = "wide" if cfg.camera == "road" else "road"
+                            order = ["auto", "road", "wide"]
+                            cfg.camera = order[(order.index(cfg.camera) + 1) % 3]
+                        elif label == "Resolution":
+                            cfg.c4_scale = {2: 3, 3: 4, 4: 2}.get(cfg.c4_scale, 3)
                         elif label == "Supersample":
                             cfg.scale = 1 if cfg.scale == 2 else 2
                         elif label == "Range" and has_sel:
                             use_sel = not use_sel
+                        elif label == "Speed":
+                            k = TIMELAPSE_STEPS.index(cfg.speed) if cfg.speed in TIMELAPSE_STEPS else 0
+                            cfg.speed = TIMELAPSE_STEPS[(k + 1) % len(TIMELAPSE_STEPS)]
+                            refresh_path()
                         elif label == "Encoder":
                             cfg.use_gpu = not cfg.use_gpu
                         elif label == "Performance":
@@ -2154,9 +2290,10 @@ def export_dialog(screen, route_dir, max_time, sel_start=None, sel_end=None):
                         elif label == "Location overlay":
                             cfg.show_osm = not cfg.show_osm
                         elif label == "Save to":
-                            p = _browse_save(route_dir)
+                            p = _browse_save(route_dir, cfg)
                             if p:
                                 cfg.out_path = p
+                                custom_path = True
                 if start_rect.collidepoint(ev.pos):
                     if use_sel:
                         cfg.t_start, cfg.t_end = sel_start, sel_end
@@ -2168,7 +2305,7 @@ def export_dialog(screen, route_dir, max_time, sel_start=None, sel_end=None):
 
         screen.fill(BG)
         title = f_lg.render("Export video", True, WHITE)
-        screen.blit(title, title.get_rect(centerx=cx, top=120))
+        screen.blit(title, title.get_rect(centerx=cx, top=95))
         for i, (label, val) in enumerate(rlist):
             yy = y0 + i * row_h
             ll = f_md.render(label, True, DIM)
@@ -2199,7 +2336,7 @@ def _shorten_path(p, n=44):
     return p if len(p) <= n else "..." + p[-(n - 3):]
 
 
-def _browse_save(route_dir):
+def _browse_save(route_dir, cfg=None):
     """Folder picker; returns a full mp4 path in the chosen folder."""
     try:
         import tkinter as tk
@@ -2208,8 +2345,9 @@ def _browse_save(route_dir):
         d = filedialog.askdirectory(title="Choose export folder")
         root.destroy()
         if d:
-            base = os.path.basename(os.path.normpath(route_dir)) if route_dir else "comma4"
-            return os.path.join(d, f"{base}_comma4viz.mp4")
+            name = os.path.basename(_default_export_path(
+                route_dir, cfg.content if cfg else "comma4", cfg.speed if cfg else 1))
+            return os.path.join(d, name)
     except Exception:
         pass
     return None
@@ -2226,11 +2364,12 @@ def _help_screen(screen):
         ("", DIM),
         ("File → Open Route / Quit", WHITE),
         ("Playback → Play/Pause, Restart, Set In/Out, Speed", WHITE),
+        ("View → Comma 4 Screen (exactly what the device displayed)", WHITE),
         ("View → Location Panel (privacy toggle)", WHITE),
-        ("Export → Export Video (choose content, camera, range, GPU)", WHITE),
+        ("Export → comma 4 screen or dashboard, camera, range, timelapse, GPU", WHITE),
         ("", DIM),
-        ("Shortcuts: Space play  •  ←→ scrub  •  I/O in-out  "
-         "•  E export  •  M location  •  Q menu", DIM),
+        ("Shortcuts: Space play  •  ←→ scrub  •  +/- speed (to 64x)  •  I/O in-out", DIM),
+        ("E export  •  C comma 4 screen  •  M location  •  Q menu", DIM),
         ("Drag the timeline to scrub anywhere.", DIM),
     ]
     waiting = True
@@ -2418,6 +2557,16 @@ def run_playback(screen, route_dir):
     sim_time = 0.0
     paused = False
     speed_mult = 1.0
+    # comma 4 device-screen view (View menu / C key)
+    c4_view = False
+    c4 = None
+    c4_last_t = None
+
+    def faster(v):
+        return next((s for s in SPEED_STEPS if s > v + 1e-6), SPEED_STEPS[-1])
+
+    def slower(v):
+        return next((s for s in reversed(SPEED_STEPS) if s < v - 1e-6), SPEED_STEPS[0])
     scrubbing = False
     resume_after_scrub = False
     in_pt = None
@@ -2465,9 +2614,12 @@ def run_playback(screen, route_dir):
                 elif action == "clear_sel":
                     in_pt = out_pt = None
                 elif action == "faster":
-                    speed_mult = min(5.0, speed_mult + 0.25)
+                    speed_mult = faster(speed_mult)
                 elif action == "slower":
-                    speed_mult = max(0.25, speed_mult - 0.25)
+                    speed_mult = slower(speed_mult)
+                elif action == "toggle_c4" and use_route:
+                    c4_view = not c4_view
+                    c4_last_t = None
                 elif action == "toggle_osm":
                     renderer.show_osm = not renderer.show_osm
                 elif action == "export" and use_route:
@@ -2490,9 +2642,12 @@ def run_playback(screen, route_dir):
                 elif ev.key == pygame.K_r:
                     sim_time = 0.0
                 elif ev.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
-                    speed_mult = min(5.0, speed_mult + 0.25)
+                    speed_mult = faster(speed_mult)
                 elif ev.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
-                    speed_mult = max(0.25, speed_mult - 0.25)
+                    speed_mult = slower(speed_mult)
+                elif ev.key == pygame.K_c and use_route:
+                    c4_view = not c4_view
+                    c4_last_t = None
                 elif ev.key == pygame.K_e and use_route:
                     do_export()
                 elif ev.key == pygame.K_m:
@@ -2526,17 +2681,29 @@ def run_playback(screen, route_dir):
 
         state = source.generate(sim_time)
 
-        road_frame = None
-        wide_frame = None
-        if use_route:
-            road_frame = source.get_road_frame(sim_time)
-            wide_frame = source.get_wide_frame(sim_time)
-
-        renderer.draw(state, paused, speed_mult, road_frame, wide_frame, route_info)
+        if use_route and c4_view:
+            if c4 is None:
+                c4 = source.make_screen(scale=C4_PREVIEW_SCALE)
+            # animations advance with route time (so 8x playback = 8x screen);
+            # jumps from scrubbing/seeking reset them like a fresh recording.
+            step = 0.0 if c4_last_t is None else sim_time - c4_last_t
+            if c4_last_t is None or step < 0 or step > max(1.0, speed_mult * 0.5):
+                c4.reset()
+                step = 1.0 / FPS
+            c4_last_t = sim_time
+            surf = source.render_screen(c4, sim_time, step)
+            renderer.draw_comma4(state, surf, paused, speed_mult, route_info)
+        else:
+            road_frame = None
+            wide_frame = None
+            if use_route:
+                road_frame = source.get_road_frame(sim_time)
+                wide_frame = source.get_wide_frame(sim_time)
+            renderer.draw(state, paused, speed_mult, road_frame, wide_frame, route_info)
         if use_route:
             hovering = scrubbing or scrub_hitbox.collidepoint(pygame.mouse.get_pos())
             renderer.draw_scrubber(sim_time, max_time, hovering, in_pt, out_pt)
-        menubar.draw(screen, {"osm": renderer.show_osm})
+        menubar.draw(screen, {"osm": renderer.show_osm, "c4": c4_view})
         pygame.display.flip()
 
 
@@ -2557,15 +2724,50 @@ def main():
         return
 
     # CLI shortcut: pass a route folder directly
+    valued = {"--export", "--content", "--camera", "--speed", "--start", "--end",
+              "--scale", "--duration", "--output"}
     route_dir = None
-    for a in sys.argv[1:]:
+    args = sys.argv[1:]
+    for i, a in enumerate(args):
+        if i > 0 and args[i - 1] in valued:
+            continue
         if not a.startswith("-") and os.path.isdir(a):
             route_dir = a
             break
 
+    def argval(name, default=None):
+        if name in args:
+            k = args.index(name)
+            if k + 1 < len(args):
+                return args[k + 1]
+        return default
+
     pygame.init()
     screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
     pygame.display.set_caption("Comma 4 Drive Visualizer")
+
+    # Headless-style export:  comma4_viz.py ROUTE --export out.mp4
+    #   [--content comma4|dashboard] [--camera auto|road|wide] [--scale 2|3|4]
+    #   [--speed 1..64] [--start SEC] [--end SEC] [--cpu] [--all-cores]
+    if route_dir and "--export" in args:
+        source = RouteDataSource(route_dir, use_hw=USE_HW)
+        info = {"car": source._car, "segments": source.route.num_segments,
+                "duration": source.duration, "route_dir": route_dir,
+                "model": source._model, "runner": source._runner}
+        cfg = ExportConfig(
+            out_path=os.path.abspath(argval("--export")),
+            content=argval("--content", "comma4"),
+            camera=argval("--camera", "auto"),
+            c4_scale=int(argval("--scale", 3)),
+            speed=max(1, int(argval("--speed", 1))),
+            t_start=float(argval("--start", 0.0)),
+            t_end=float(argval("--end", 0.0)),
+            use_gpu="--cpu" not in args,
+            all_cores="--all-cores" in args)
+        ok, msg = export_route(screen, source, info, source.duration, cfg)
+        print(("Exported: " if ok else "Export failed: ") + str(msg))
+        pygame.quit()
+        sys.exit(0 if ok else 1)
 
     if route_dir:
         result = run_playback(screen, route_dir)
