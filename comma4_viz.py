@@ -1718,15 +1718,119 @@ class ExportConfig:
     all_cores: bool = False      # multi-process render across all CPU cores
 
 
-def _default_export_path(route_dir, content="comma4", speed=1):
-    base = os.path.basename(os.path.normpath(route_dir)) if route_dir else "comma4"
+# ── Export file naming ───────────────────────────────────────────────────────
+# The file name is a pattern; {tokens} are filled from the drive and the
+# export settings. Patterns and the chosen folder are remembered.
+DEFAULT_NAME_PATTERN = "{route}_{content}{lapse}"
+NAME_PRESETS = (
+    ("Route + settings", "{route}_{content}{lapse}"),
+    ("Date + clip times", "{date}_{time}_{start}-{end}{lapse}"),
+    ("Date + number", "drive_{date}_{n}"),
+    ("Private (no date)", "clip_{n}"),
+)
+NAME_TOKENS = ("route", "date", "time", "start", "end", "length", "speed",
+               "lapse", "content", "camera", "res", "n")
+_BAD_NAME_CHARS = '<>:"/\\|?*'
+
+
+def _default_export_dir():
+    d = _load_settings().get("export_dir")
+    if d and os.path.isdir(d):
+        return d
     docs = os.path.join(os.path.expanduser("~"), "Desktop")
-    if not os.path.isdir(docs):
-        docs = os.path.expanduser("~")
-    tag = "comma4screen" if content == "comma4" else "comma4viz"
-    if speed and speed > 1:
-        tag += f"_timelapse{speed}x"
-    return os.path.join(docs, f"{base}_{tag}.mp4")
+    return docs if os.path.isdir(docs) else os.path.expanduser("~")
+
+
+def _drive_datetime(route_dir, start_unix=None):
+    """Drive start as (YYYY-MM-DD, HH-MM), local time: from the GPS clock in
+    the logs, else the route name (older openpilot), else the oldest
+    log/video file's modified time."""
+    import re, datetime
+    if start_unix:
+        dt = datetime.datetime.fromtimestamp(start_unix)
+        return dt.strftime("%Y-%m-%d"), dt.strftime("%H-%M")
+    name = os.path.basename(os.path.normpath(route_dir or ""))
+    m = re.search(r"(\d{4}-\d{2}-\d{2})--(\d{2})-(\d{2})", name)
+    if m:
+        return m.group(1), f"{m.group(2)}-{m.group(3)}"
+    oldest = None
+    try:
+        for root, dirs, files in os.walk(route_dir):
+            if root.count(os.sep) - route_dir.rstrip(os.sep).count(os.sep) > 2:
+                dirs[:] = []
+                continue
+            for fn in files:
+                if fn.split(".")[0] in ("rlog", "qlog", "fcamera", "ecamera", "qcamera"):
+                    mt = os.path.getmtime(os.path.join(root, fn))
+                    oldest = mt if oldest is None else min(oldest, mt)
+    except Exception:
+        pass
+    if oldest is None:
+        return "nodate", "0000"
+    dt = datetime.datetime.fromtimestamp(oldest)
+    return dt.strftime("%Y-%m-%d"), dt.strftime("%H-%M")
+
+
+def _fmt_clip_t(s):
+    s = int(max(0, s))
+    return f"{s // 60}m{s % 60:02d}s"
+
+
+def _sanitize_name(name):
+    name = "".join("_" if (c in _BAD_NAME_CHARS or ord(c) < 32) else c for c in name)
+    name = name.strip(" .")
+    return name or "export"
+
+
+def resolve_export_name(pattern, route_dir, cfg, t0, t1, folder=None, drive_dt=None):
+    """Fill {tokens} in pattern → a safe file name ending in .mp4.
+
+    {n} becomes the first number that doesn't clash with a file in folder;
+    unknown tokens are left as typed so a typo is visible in the preview."""
+    date, tm = drive_dt or _drive_datetime(route_dir)
+    speed = max(1, int(cfg.speed or 1))
+    if cfg.content == "comma4":
+        res = f"{536 * cfg.c4_scale}x{240 * cfg.c4_scale}"
+    else:
+        res = f"{WINDOW_W * cfg.scale}x{WINDOW_H * cfg.scale}"
+    vals = {
+        "route": os.path.basename(os.path.normpath(route_dir)) if route_dir else "demo",
+        "date": date, "time": tm,
+        "start": _fmt_clip_t(t0), "end": _fmt_clip_t(t1), "length": _fmt_clip_t(t1 - t0),
+        "speed": f"{speed}x",
+        "lapse": f"_timelapse{speed}x" if speed > 1 else "",
+        "content": "comma4screen" if cfg.content == "comma4" else "dashboard",
+        "camera": cfg.camera if cfg.content == "comma4" else "all",
+        "res": res,
+    }
+
+    def fill(n):
+        out = pattern or DEFAULT_NAME_PATTERN
+        for k, v in vals.items():
+            out = out.replace("{" + k + "}", v)
+        out = out.replace("{n}", str(n))
+        out = _sanitize_name(out)
+        if out.lower().endswith(".mp4"):
+            out = out[:-4]
+        return out + ".mp4"
+
+    if "{n}" in (pattern or ""):
+        for n in range(1, 10000):
+            nm = fill(n)
+            if not folder or not os.path.exists(os.path.join(folder, nm)):
+                return nm
+    return fill(1)
+
+
+def _unique_path(path):
+    """path, or 'name (2).mp4', 'name (3).mp4'… if it already exists."""
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    k = 2
+    while os.path.exists(f"{root} ({k}){ext}"):
+        k += 1
+    return f"{root} ({k}){ext}"
 
 
 def _clip_track(track, t0, t1):
@@ -1834,6 +1938,135 @@ def _encoder_args(use_gpu, max_perf=True):
     return ["-threads", "0", "-c:v", "libx264", "-crf", "18", "-preset", preset], "CPU (x264)"
 
 
+# ── Export size estimate ─────────────────────────────────────────────────────
+# Encoders run at constant quality, so file size depends on the scenery (night
+# noise, rain, city detail all cost bits). The estimate is a bits-per-pixel
+# model tuned for road footage, corrected by how big your previous exports
+# actually came out (stored per content/encoder in the settings file).
+_SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".comma4_viz.json")
+
+
+def _load_settings():
+    try:
+        import json
+        with open(_SETTINGS_PATH) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_settings(**updates):
+    try:
+        import json
+        d = _load_settings()
+        d.update(updates)
+        with open(_SETTINGS_PATH, "w") as f:
+            json.dump(d, f, indent=1)
+    except Exception:
+        pass
+
+
+def _size_key(cfg):
+    if cfg.all_cores:
+        enc = "x264"
+    elif cfg.use_gpu:
+        enc = gpu_encoder() or "x264"
+    else:
+        enc = "x264"
+    return f"{cfg.content}:{enc}"
+
+
+def _load_size_calib():
+    d = _load_settings().get("size_calib")
+    return d if isinstance(d, dict) else {}
+
+
+def _raw_size_estimate(cfg, clip_len):
+    """Model-only estimate in bytes for a clip_len-second slice of the drive."""
+    speed = max(1, int(cfg.speed or 1))
+    frames = max(1, int(clip_len / (speed / FPS)))
+    if cfg.content == "comma4":
+        s = cfg.c4_scale
+        px = (536 * s) * (240 * s)
+        ref = 1608 * 720
+        # camera fills the screen; bpp falls a little as resolution rises
+        bits = 0.12 * ref * (px / ref) ** 0.85
+    else:
+        # only the two camera panels (~1/3 of the window) carry real detail;
+        # the supersampled version is an upscale, which compresses well
+        bits = 0.05 * WINDOW_W * WINDOW_H * (1.4 if cfg.scale >= 2 else 1.0)
+    # sped-up frames differ more from each other → less inter-frame saving
+    bits *= min(2.5, 1.0 + 0.4 * math.log2(speed))
+    if cfg.all_cores or not cfg.use_gpu or not gpu_encoder():
+        bits *= 1.12 if (cfg.all_cores or cfg.max_perf) else 1.0  # veryfast vs medium
+    else:
+        bits *= {"h264_amf": 1.5, "h264_nvenc": 1.3, "h264_qsv": 1.3,
+                 "h264_videotoolbox": 1.2}.get(gpu_encoder(), 1.3)
+    return frames * bits / 8 + 50_000  # + container overhead
+
+
+def estimate_export_size(cfg, clip_len):
+    """(estimate, low, high, calibrated) in bytes."""
+    est = _raw_size_estimate(cfg, clip_len)
+    c = _load_size_calib().get(_size_key(cfg))
+    if c and c.get("n", 0) > 0 and c.get("ratio", 0) > 0:
+        est *= c["ratio"]
+        lo, hi = 0.75, 1.35
+        calibrated = True
+    else:
+        lo, hi = 0.55, 1.7
+        calibrated = False
+    return est, est * lo, est * hi, calibrated
+
+
+def _record_export_size(cfg, clip_len, actual_bytes):
+    """Fold a finished export's real size into the calibration (running mean)."""
+    try:
+        raw = _raw_size_estimate(cfg, clip_len)
+        if raw <= 0 or actual_bytes <= 0:
+            return
+        r = actual_bytes / raw
+        d = _load_size_calib()
+        c = d.get(_size_key(cfg), {"ratio": 1.0, "n": 0})
+        n = min(c.get("n", 0), 9)  # cap → recent drives keep mattering
+        c = {"ratio": (c.get("ratio", 1.0) * n + r) / (n + 1), "n": n + 1}
+        d[_size_key(cfg)] = c
+        _save_settings(size_calib=d)
+    except Exception:
+        pass
+
+
+def _fmt_bytes(b):
+    if b >= 1024 ** 3:
+        return f"{b / 1024 ** 3:.1f} GB"
+    if b >= 100 * 1024 ** 2:
+        return f"{b / 1024 ** 2:.0f} MB"
+    if b >= 1024 ** 2:
+        return f"{b / 1024 ** 2:.1f} MB"
+    return f"{b / 1024:.0f} KB"
+
+
+def _size_estimate_text(cfg, clip_len):
+    est, lo, hi, cal = estimate_export_size(cfg, clip_len)
+    tail = "from your past exports" if cal else "varies with scenery"
+    return f"~{_fmt_bytes(est)}   ({_fmt_bytes(lo)} – {_fmt_bytes(hi)}, {tail})"
+
+
+def _projected_size(path_or_paths, frac):
+    """Bytes written so far and the size projected for the finished file."""
+    paths = path_or_paths if isinstance(path_or_paths, (list, tuple)) else [path_or_paths]
+    now = 0
+    for p in paths:
+        try:
+            now += os.path.getsize(p)
+        except OSError:
+            pass
+    # the encoder buffers ~2 s before writing, so wait for real data
+    proj = now / frac if frac > 0.12 and now > 64 * 1024 else None
+    return now, proj
+
+
 def _render_chunk_worker(task):
     """Worker process: render frames [i0, i1) of a clip to a temp mp4.
 
@@ -1936,9 +2169,12 @@ def export_route_parallel(screen, source, route_info, max_time, cfg: ExportConfi
             if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
                 pool.terminate()
                 return False, "Export cancelled"
+        now_b, proj_b = _projected_size([t[9] for t in tasks], frac)
+        size_s = (f"   {_fmt_bytes(now_b)} → ~{_fmt_bytes(proj_b)}" if proj_b
+                  else (f"   {_fmt_bytes(now_b)} written" if now_b > 64 * 1024 else ""))
         _loading_screen(screen, "Exporting (all cores)…",
                         f"{done}/{total_frames} frames   {nchunks} cores   "
-                        f"elapsed {int(elapsed)}s   ETA {int(eta)}s", frac)
+                        f"elapsed {int(elapsed)}s   ETA {int(eta)}s{size_s}", frac)
         _time.sleep(0.1)
 
     results = result.get()
@@ -1961,7 +2197,22 @@ def export_route_parallel(screen, source, route_info, max_time, cfg: ExportConfi
 
 
 def export_route(screen, source, route_info, max_time, cfg: ExportConfig):
-    """Render a route (or a range) to mp4 per the ExportConfig. Returns (ok, msg)."""
+    """Render a route (or a range) to mp4 per the ExportConfig. Returns (ok, msg).
+
+    On success msg is the output path; the real file size is fed back into the
+    size estimator so later estimates match your drives.
+    """
+    ok, msg = _export_route(screen, source, route_info, max_time, cfg)
+    if ok:
+        t0, t1 = _export_range(cfg, max_time)
+        try:
+            _record_export_size(cfg, t1 - t0, os.path.getsize(cfg.out_path))
+        except OSError:
+            pass
+    return ok, msg
+
+
+def _export_route(screen, source, route_info, max_time, cfg: ExportConfig):
     import subprocess, time as _time
 
     if cfg.content not in ("comma4", "dashboard"):
@@ -2007,6 +2258,7 @@ def export_route(screen, source, route_info, max_time, cfg: ExportConfig):
 
     _threading.Thread(target=_producer, daemon=True).start()
     lapse = f"   timelapse {cr.speed}x" if cr.speed > 1 else ""
+    size_s = ""
 
     try:
         while True:
@@ -2039,6 +2291,11 @@ def export_route(screen, source, route_info, max_time, cfg: ExportConfig):
                 msg = (f"frame {i}/{total}  ({_fmt_t(t_now - t0)} / {_fmt_t(t1 - t0)} of drive){lapse}   "
                        f"{enc_label}   {fps_now:.0f} fps   "
                        f"elapsed {int(elapsed)}s   {eta_s}")
+                if i % 20 == 0:
+                    now_b, proj_b = _projected_size(cfg.out_path, frac)
+                    size_s = (f"   {_fmt_bytes(now_b)} → ~{_fmt_bytes(proj_b)}" if proj_b
+                              else (f"   {_fmt_bytes(now_b)} written" if now_b > 64 * 1024 else ""))
+                msg += size_s
                 _loading_screen(screen, "Exporting video…", msg, frac, preview=cr.last_surface)
         proc.stdin.close()
         proc.wait()
@@ -2178,29 +2435,57 @@ def _loading_screen(screen, title, message="", frac=None, preview=None):
     pygame.display.flip()
 
 
-def export_dialog(screen, route_dir, max_time, sel_start=None, sel_end=None):
+def export_dialog(screen, route_dir, max_time, sel_start=None, sel_end=None, start_unix=None):
     """Interactive export settings. Returns ExportConfig or None if cancelled."""
     clock = pygame.time.Clock()
     f_lg = pygame.font.SysFont("DejaVu Sans", 30, bold=True)
     f_md = pygame.font.SysFont("DejaVu Sans", 20)
     f_sm = pygame.font.SysFont("DejaVu Sans", 16)
 
-    cfg = ExportConfig(out_path=_default_export_path(route_dir))
-    custom_path = False
+    cfg = ExportConfig()
     enc = gpu_encoder()
     has_sel = sel_start is not None and sel_end is not None and sel_end > sel_start
     use_sel = has_sel
 
+    st = _load_settings()
+    folder = _default_export_dir()
+    pattern = st.get("name_pattern") or DEFAULT_NAME_PATTERN
+    drive_dt = _drive_datetime(route_dir, start_unix) if route_dir else ("nodate", "0000")
+    editing = False
+    edit_text = ""
+
     cx = WINDOW_W // 2
     col_x = cx - 300
     val_x = cx - 60
+    box_w = 560
     row_h = 46
-    y0 = 150
+    y0 = 140
     cam_labels = {"auto": "Auto  (switches road/wide like the device)",
                   "road": "Road (narrow) only", "wide": "Wide only"}
 
+    def clip_range():
+        return (sel_start, sel_end) if use_sel else (0.0, max_time)
+
     def clip_len():
-        return (sel_end - sel_start) if use_sel else max_time
+        a, b = clip_range()
+        return b - a
+
+    def cur_pattern():
+        return edit_text if editing else pattern
+
+    def resolved_name():
+        a, b = clip_range()
+        return resolve_export_name(cur_pattern(), route_dir, cfg, a, b, folder, drive_dt)
+
+    def final_path():
+        return _unique_path(os.path.join(folder, resolved_name()))
+
+    def fit(font, text, maxw):
+        if font.size(text)[0] <= maxw:
+            return text
+        while text and font.size("…" + text)[0] > maxw:
+            text = text[1:]
+        return "…" + text
 
     def rows():
         if cfg.content == "comma4":
@@ -2228,33 +2513,127 @@ def export_dialog(screen, route_dir, max_time, sel_start=None, sel_end=None):
         ]
         if cfg.content == "dashboard":
             r.append(("Location overlay", "On" if cfg.show_osm else "Off  (privacy)"))
-        r.append(("Save to", _shorten_path(cfg.out_path, 52)))
+        r.append(("File name", os.path.basename(final_path())))
+        r.append(("Save to folder", folder))
         return r
 
-    def refresh_path():
-        if not custom_path:
-            cfg.out_path = _default_export_path(route_dir, cfg.content, cfg.speed)
+    def start_edit():
+        nonlocal editing, edit_text
+        editing, edit_text = True, pattern
+        pygame.key.start_text_input()
+        pygame.key.set_repeat(400, 35)
+
+    def end_edit(apply=True):
+        nonlocal editing, pattern
+        if editing and apply:
+            pattern = edit_text.strip() or DEFAULT_NAME_PATTERN
+        editing = False
+        pygame.key.stop_text_input()
+        pygame.key.set_repeat()
+
+    def paste_text():
+        try:
+            import tkinter as tk
+            root = tk.Tk(); root.withdraw()
+            txt = root.clipboard_get()
+            root.destroy()
+            return txt.replace("\n", " ").strip()
+        except Exception:
+            return ""
+
+    def finish():
+        end_edit(True)
+        a, b = clip_range()
+        cfg.t_start, cfg.t_end = a, b
+        cfg.out_path = final_path()
+        _save_settings(name_pattern=pattern, export_dir=folder)
+        return cfg
 
     while True:
         mouse = pygame.mouse.get_pos()
         rlist = rows()
-        row_rects = [pygame.Rect(val_x, y0 + i * row_h - 4, 560, row_h - 8) for i in range(len(rlist))]
-        by = y0 + len(rlist) * row_h + 14
+        row_rects = [pygame.Rect(val_x, y0 + i * row_h - 4, box_w, row_h - 8) for i in range(len(rlist))]
+        name_i = [l for l, _ in rlist].index("File name")
+        name_rect = row_rects[name_i]
+        est_y = y0 + len(rlist) * row_h + 6
+
+        # pattern helper (presets + tokens), shown while editing the name
+        chip_rects = []
+        help_y = est_y + 40
+        preset_lbl_y = tok_lbl_y = 0
+        if editing:
+            preset_lbl_y = help_y + 30
+            x, yy = col_x, preset_lbl_y + 24
+            for label, pat in NAME_PRESETS:
+                w = f_sm.size(label)[0] + 20
+                if x + w > cx + 500:
+                    x, yy = col_x, yy + 32
+                chip_rects.append((pygame.Rect(x, yy, w, 26), label, ("preset", pat)))
+                x += w + 8
+            tok_lbl_y = yy + 38
+            x, yy = col_x, tok_lbl_y + 24
+            for tok in NAME_TOKENS:
+                label = "{" + tok + "}"
+                w = f_sm.size(label)[0] + 16
+                if x + w > cx + 500:
+                    x, yy = col_x, yy + 32
+                chip_rects.append((pygame.Rect(x, yy, w, 26), label, ("token", label)))
+                x += w + 6
+            by = yy + 50
+        else:
+            by = est_y + 44
         start_rect = pygame.Rect(cx - 230, by, 210, 46)
         cancel_rect = pygame.Rect(cx + 20, by, 210, 46)
 
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
+                end_edit(False)
                 return None
-            elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
-                return None
+            elif editing and ev.type == pygame.TEXTINPUT:
+                edit_text += ev.text
+            elif ev.type == pygame.KEYDOWN:
+                if editing:
+                    mods = getattr(ev, "mod", 0) | pygame.key.get_mods()
+                    if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                        end_edit(True)
+                    elif ev.key == pygame.K_ESCAPE:
+                        end_edit(False)
+                    elif ev.key == pygame.K_BACKSPACE:
+                        if mods & pygame.KMOD_CTRL:
+                            # delete a whole {token} or word
+                            t = edit_text.rstrip()
+                            if t.endswith("}") and "{" in t:
+                                edit_text = t[:t.rfind("{")]
+                            else:
+                                k = max(t.rfind(c) for c in " _-.") if t else -1
+                                edit_text = t[:k + 1] if k >= 0 else ""
+                        else:
+                            edit_text = edit_text[:-1]
+                    elif ev.key == pygame.K_v and mods & pygame.KMOD_CTRL:
+                        edit_text += paste_text()
+                    elif ev.key == pygame.K_TAB:
+                        pats = [p for _, p in NAME_PRESETS]
+                        k = pats.index(edit_text) if edit_text in pats else -1
+                        edit_text = pats[(k + 1) % len(pats)]
+                elif ev.key == pygame.K_ESCAPE:
+                    return None
+                elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    return finish()
             elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+                if editing:
+                    hit = next((c for c in chip_rects if c[0].collidepoint(ev.pos)), None)
+                    if hit:
+                        kind, val = hit[2]
+                        edit_text = val if kind == "preset" else edit_text + val
+                        continue
+                    if name_rect.collidepoint(ev.pos):
+                        continue
+                    end_edit(True)
                 for i, rr in enumerate(row_rects):
                     if rr.collidepoint(ev.pos):
                         label = rlist[i][0]
                         if label == "Content":
                             cfg.content = "dashboard" if cfg.content == "comma4" else "comma4"
-                            refresh_path()
                         elif label == "Camera":
                             order = ["auto", "road", "wide"]
                             cfg.camera = order[(order.index(cfg.camera) + 1) % 3]
@@ -2267,7 +2646,6 @@ def export_dialog(screen, route_dir, max_time, sel_start=None, sel_end=None):
                         elif label == "Speed":
                             k = TIMELAPSE_STEPS.index(cfg.speed) if cfg.speed in TIMELAPSE_STEPS else 0
                             cfg.speed = TIMELAPSE_STEPS[(k + 1) % len(TIMELAPSE_STEPS)]
-                            refresh_path()
                         elif label == "Encoder":
                             cfg.use_gpu = not cfg.use_gpu
                         elif label == "Performance":
@@ -2280,37 +2658,67 @@ def export_dialog(screen, route_dir, max_time, sel_start=None, sel_end=None):
                                 cfg.max_perf, cfg.all_cores = False, False
                         elif label == "Location overlay":
                             cfg.show_osm = not cfg.show_osm
-                        elif label == "Save to":
-                            p = _browse_save(route_dir, cfg)
-                            if p:
-                                cfg.out_path = p
-                                custom_path = True
+                        elif label == "File name":
+                            start_edit()
+                        elif label == "Save to folder":
+                            d = _browse_dir(folder)
+                            if d:
+                                folder = d
                 if start_rect.collidepoint(ev.pos):
-                    if use_sel:
-                        cfg.t_start, cfg.t_end = sel_start, sel_end
-                    else:
-                        cfg.t_start, cfg.t_end = 0.0, max_time
-                    return cfg
+                    return finish()
                 if cancel_rect.collidepoint(ev.pos):
+                    end_edit(False)
                     return None
 
         screen.fill(BG)
         title = f_lg.render("Export video", True, WHITE)
-        screen.blit(title, title.get_rect(centerx=cx, top=95))
+        screen.blit(title, title.get_rect(centerx=cx, top=88))
         for i, (label, val) in enumerate(rlist):
             yy = y0 + i * row_h
             ll = f_md.render(label, True, DIM)
             screen.blit(ll, (col_x, yy))
             rr = row_rects[i]
+            is_edit = editing and i == name_i
             hov = rr.collidepoint(mouse)
-            pygame.draw.rect(screen, (30, 40, 55) if not hov else (45, 60, 80), rr, border_radius=6)
-            pygame.draw.rect(screen, CAM_BORDER, rr, 1, border_radius=6)
-            vv = f_md.render(val, True, WHITE)
-            screen.blit(vv, (rr.x + 12, rr.y + 6))
+            bg = (20, 28, 40) if is_edit else ((45, 60, 80) if hov else (30, 40, 55))
+            pygame.draw.rect(screen, bg, rr, border_radius=6)
+            pygame.draw.rect(screen, CYAN_T if is_edit else CAM_BORDER, rr, 2 if is_edit else 1,
+                             border_radius=6)
+            if is_edit:
+                txt = fit(f_md, edit_text, box_w - 30)
+                vv = f_md.render(txt, True, WHITE)
+                screen.blit(vv, (rr.x + 12, rr.y + 6))
+                if (pygame.time.get_ticks() // 500) % 2 == 0:
+                    cxr = rr.x + 13 + vv.get_width()
+                    pygame.draw.line(screen, WHITE, (cxr, rr.y + 8), (cxr, rr.bottom - 8), 2)
+            else:
+                vv = f_md.render(fit(f_md, val, box_w - 24), True, WHITE)
+                screen.blit(vv, (rr.x + 12, rr.y + 6))
+
+        el = f_md.render("Estimated size", True, DIM)
+        screen.blit(el, (col_x, est_y))
+        ev_ = f_md.render(_size_estimate_text(cfg, clip_len()), True, CYAN_T)
+        screen.blit(ev_, (val_x + 12, est_y))
+
+        if editing:
+            prev = f_sm.render("Will save as:  " + os.path.basename(final_path()), True, GREEN_T)
+            screen.blit(prev, (col_x, help_y))
+            h1 = f_sm.render("Presets  (Tab cycles)", True, DIM)
+            screen.blit(h1, (col_x, preset_lbl_y))
+            h2 = f_sm.render("Insert a token  (filled in from the drive and the export settings)", True, DIM)
+            screen.blit(h2, (col_x, tok_lbl_y))
+            for r, label, _ in chip_rects:
+                hov = r.collidepoint(mouse)
+                pygame.draw.rect(screen, (45, 60, 80) if hov else (30, 40, 55), r, border_radius=13)
+                pygame.draw.rect(screen, CAM_BORDER, r, 1, border_radius=13)
+                t = f_sm.render(label, True, WHITE)
+                screen.blit(t, t.get_rect(center=r.center))
 
         _draw_button(screen, f_md, "Start Export", start_rect, mouse)
         _draw_button(screen, f_md, "Cancel", cancel_rect, mouse, ORANGE)
-        hint = f_sm.render("Click a value to change it  •  Esc to cancel", True, DIM)
+        hint_txt = ("Type a name or pattern  •  Enter to apply  •  Esc to undo  •  Ctrl+V paste"
+                    if editing else "Click a value to change it  •  Enter to export  •  Esc to cancel")
+        hint = f_sm.render(hint_txt, True, DIM)
         screen.blit(hint, hint.get_rect(centerx=cx, bottom=WINDOW_H - 30))
         pygame.display.flip()
         clock.tick(30)
@@ -2327,21 +2735,18 @@ def _shorten_path(p, n=44):
     return p if len(p) <= n else "..." + p[-(n - 3):]
 
 
-def _browse_save(route_dir, cfg=None):
-    """Folder picker; returns a full mp4 path in the chosen folder."""
+def _browse_dir(initial=None):
+    """Native folder picker; returns the chosen folder or None."""
     try:
         import tkinter as tk
         from tkinter import filedialog
         root = tk.Tk(); root.withdraw(); root.attributes("-topmost", True)
-        d = filedialog.askdirectory(title="Choose export folder")
+        d = filedialog.askdirectory(title="Choose export folder",
+                                    initialdir=initial if initial and os.path.isdir(initial) else None)
         root.destroy()
-        if d:
-            name = os.path.basename(_default_export_path(
-                route_dir, cfg.content if cfg else "comma4", cfg.speed if cfg else 1))
-            return os.path.join(d, name)
+        return d or None
     except Exception:
-        pass
-    return None
+        return None
 
 
 def _help_screen(screen):
@@ -2569,9 +2974,15 @@ def run_playback(screen, route_dir):
         return max(0.0, min(1.0, frac)) * max_time
 
     def do_export():
-        cfg = export_dialog(screen, route_dir, max_time, in_pt, out_pt)
+        cfg = export_dialog(screen, route_dir, max_time, in_pt, out_pt,
+                            getattr(getattr(source, "route", None), "start_unix", None))
         if cfg is not None:
             ok, msg = export_route(screen, source, route_info, max_time, cfg)
+            if ok:
+                try:
+                    msg = f"{msg}  ({_fmt_bytes(os.path.getsize(msg))})"
+                except OSError:
+                    pass
             _error_screen(screen, "Exported video" if ok else "Export",
                           f"Saved to  {msg}" if ok else msg)
 
@@ -2755,7 +3166,23 @@ def main():
             t_end=float(argval("--end", 0.0)),
             use_gpu="--cpu" not in args,
             all_cores="--all-cores" in args)
+        t0, t1 = _export_range(cfg, source.duration)
+        # --export may be a folder, or a name with {tokens} like the dialog's
+        out = cfg.out_path
+        if os.path.isdir(out) or "{" in os.path.basename(out):
+            folder = out if os.path.isdir(out) else (os.path.dirname(out) or ".")
+            pat = DEFAULT_NAME_PATTERN if os.path.isdir(out) else os.path.basename(out)
+            cfg.out_path = os.path.join(folder, resolve_export_name(
+                pat, route_dir, cfg, t0, t1, folder,
+                _drive_datetime(route_dir, getattr(source.route, "start_unix", None))))
+        print("Saving to: " + cfg.out_path)
+        print("Estimated size: " + _size_estimate_text(cfg, t1 - t0))
         ok, msg = export_route(screen, source, info, source.duration, cfg)
+        if ok:
+            try:
+                msg = f"{msg}  ({_fmt_bytes(os.path.getsize(msg))})"
+            except OSError:
+                pass
         print(("Exported: " if ok else "Export failed: ") + str(msg))
         pygame.quit()
         sys.exit(0 if ok else 1)

@@ -142,7 +142,31 @@ Click a value to change it:
   or CPU.
 - **Performance**: Balanced / Max / Max — ALL CORES.
 - **Location overlay** (dashboard): on/off (privacy).
-- **Save to**: pick any folder (defaults to Desktop).
+- **File name**: click it and type a name, or build one from **tokens** that
+  are filled in automatically (click a token chip to insert it, or pick a
+  preset — `Tab` cycles presets). The dialog shows the final name as you type.
+  An existing file is never overwritten — ` (2)` is added instead.
+
+  | Token | Becomes |
+  |---|---|
+  | `{route}` | route folder name |
+  | `{date}` `{time}` | when the drive started (from GPS, local time), e.g. `2025-07-04` `14-30` |
+  | `{start}` `{end}` `{length}` | clip position / length, e.g. `2m00s` |
+  | `{speed}` `{lapse}` | `8x` / `_timelapse8x` (empty at real time) |
+  | `{content}` `{camera}` `{res}` | `comma4screen` / `auto` / `1608x720` |
+  | `{n}` | next free number in the folder (`clip_1`, `clip_2`, …) |
+
+  Presets: *Route + settings* (`{route}_{content}{lapse}`, the default),
+  *Date + clip times*, *Date + number*, and *Private (no date)* (`clip_{n}`).
+- **Save to folder**: pick any folder (defaults to Desktop).
+- **Estimated size** is shown under the settings. It starts as a rough guess
+  (shown as a range, since size depends on scenery and lighting) and gets
+  more accurate after each export, because it learns from the real sizes of
+  your exports. While exporting, the progress line shows the size written so
+  far and the projected final size; the finished size is shown at the end.
+
+Your file-name pattern, folder and size history are remembered in
+`.comma4_viz.json` in your user folder.
 
 **Shortened clips only show the clip.** When you export a selection, no frame
 reveals the rest of the drive: the GPS trace on the map is cut to the
@@ -159,6 +183,10 @@ no extra install.
 ```
 Comma4Visualizer.exe "D:\drives\my_drive" --export clip.mp4 --start 120 --end 300 --speed 8
 ```
+
+`--export` can be a folder (uses the default name) or a name with the same
+`{tokens}` as the dialog, e.g. `--export "D:\clips\{date}_{start}-{end}.mp4"`.
+The estimated and final size are printed.
 
 Options: `--content comma4|dashboard`, `--camera auto|road|wide`,
 `--scale 2|3|4` (comma 4 screen), `--speed 1..64` (timelapse), `--start` /
